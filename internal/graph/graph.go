@@ -30,6 +30,9 @@ const (
 	// which is the issuer every app here checks.
 	tokenVersion = 2
 
+	// credentialName is the one federated credential the controller adds to each app.
+	credentialName = "workload-identity"
+
 	maxBody = 1 << 20
 
 	appFields = "id,appId,displayName,identifierUris,signInAudience,tags,api,passwordCredentials,keyCredentials," +
@@ -63,6 +66,24 @@ type App struct {
 	SoleOwner bool
 	// Unexpected names each kind of access that this controller never adds, such as "client secret".
 	Unexpected []string
+
+	// PrincipalID is the object ID of the app's service principal, the identity that signs in.
+	// It is empty when the app has none yet.
+	PrincipalID string
+	// Credential is the pod identity the app trusts. It is nil when the app trusts none yet.
+	Credential *Credential
+}
+
+// Credential names the one pod identity that may sign in as the app.
+type Credential struct {
+	Issuer   string
+	Subject  string
+	Audience string
+}
+
+// PodCredential trusts the SPIFFE identity subject, as issued by issuer.
+func PodCredential(issuer, subject string) *Credential {
+	return &Credential{Issuer: issuer, Subject: subject, Audience: entraAssertionAudience}
 }
 
 // Error is a refused Graph call. It holds the status and Graph's short code, never the body.
@@ -82,6 +103,12 @@ func (e *Error) Denied() bool {
 		return true
 	}
 	return false
+}
+
+// MaybeTooSoon reports whether Graph gives this answer about an app it has not finished creating.
+// Its servers catch up at different times, so one can say 403, 404 or "already exists" for a while.
+func (e *Error) MaybeTooSoon() bool {
+	return e.Status == http.StatusForbidden || e.Status == http.StatusNotFound || e.Status == http.StatusConflict
 }
 
 // Client talks to Microsoft Graph.
@@ -124,6 +151,23 @@ type api struct {
 
 type redirects struct {
 	RedirectURIs []string `json:"redirectUris,omitempty"`
+}
+
+type principal struct {
+	ID     string   `json:"id,omitempty"`
+	AppID  string   `json:"appId,omitempty"`
+	Owners []string `json:"owners@odata.bind,omitempty"`
+
+	// The controller only reads the fields below.
+	PasswordCredentials []json.RawMessage `json:"passwordCredentials,omitempty"`
+	KeyCredentials      []json.RawMessage `json:"keyCredentials,omitempty"`
+}
+
+type federatedCredential struct {
+	Name      string   `json:"name,omitempty"`
+	Issuer    string   `json:"issuer"`
+	Subject   string   `json:"subject"`
+	Audiences []string `json:"audiences"`
 }
 
 // page is one page of a Graph list.
@@ -173,13 +217,9 @@ func (c *Client) Find(ctx context.Context, identifierURI string) (*App, error) {
 // Create makes the app. The URI is part of the same call, so Entra refuses a second copy
 // if the first answer was lost.
 func (c *Client) Create(ctx context.Context, want App) (*App, error) {
-	base := c.BaseURL
-	if base == "" {
-		base = defaultBaseURL
-	}
 	body := settings(want)
 	body.Tags = []string{ownerTagPrefix + want.Owner}
-	body.Owners = []string{base + "/directoryObjects/" + c.PrincipalID}
+	body.Owners = c.selfAsOwner()
 	var got application
 	if err := c.do(ctx, http.MethodPost, "/applications", body, &got); err != nil {
 		return nil, err
@@ -192,29 +232,135 @@ func (c *Client) Create(ctx context.Context, want App) (*App, error) {
 	return app, nil
 }
 
-// inspect adds what Entra keeps outside the app itself: its owners and federated credentials.
+// EnableSignIn gives the app a service principal and makes it trust want's pod identity.
+// It does only the steps that got shows are missing or different.
+func (c *Client) EnableSignIn(ctx context.Context, got *App, want App) error {
+	if !IsGUID(got.ObjectID) || !IsGUID(got.ClientID) {
+		return errors.New("the app has no usable IDs")
+	}
+	if want.Credential == nil || want.Credential.Issuer == "" || want.Credential.Subject == "" {
+		return errors.New("no pod identity to trust")
+	}
+	if got.PrincipalID == "" {
+		var made principal
+		body := principal{AppID: got.ClientID, Owners: c.selfAsOwner()}
+		if err := c.do(ctx, http.MethodPost, "/servicePrincipals", body, &made); err != nil {
+			return err
+		}
+		if !IsGUID(made.ID) {
+			return errors.New("graph created a service principal but returned no usable ID")
+		}
+		got.PrincipalID = made.ID
+	}
+
+	path := "/applications/" + got.ObjectID + "/federatedIdentityCredentials"
+	body := federatedCredential{
+		Issuer: want.Credential.Issuer, Subject: want.Credential.Subject, Audiences: []string{want.Credential.Audience},
+	}
+	switch {
+	case got.Credential == nil:
+		body.Name = credentialName
+		return c.do(ctx, http.MethodPost, path, body, nil)
+	case *got.Credential != *want.Credential:
+		return c.do(ctx, http.MethodPatch, path+"/"+credentialName, body, nil)
+	}
+	return nil
+}
+
+// selfAsOwner names the controller as owner, since OwnedBy only allows changes to what it owns.
+func (c *Client) selfAsOwner() []string {
+	return []string{c.base() + "/directoryObjects/" + c.PrincipalID}
+}
+
+func (c *Client) base() string {
+	if c.BaseURL == "" {
+		return defaultBaseURL
+	}
+	return c.BaseURL
+}
+
+// inspect adds what Entra keeps outside the app itself: owners, service principal and federated credentials.
 // An app without an owner tag is never touched, so it needs no closer look.
 func (c *Client) inspect(ctx context.Context, a application) (*App, error) {
 	app := toApp(a)
 	if app.Owner == "" {
 		return app, nil
 	}
-	if !IsGUID(a.ID) {
-		return nil, errors.New("graph returned an app with no usable ID")
+	if !IsGUID(a.ID) || !IsGUID(a.AppID) {
+		return nil, errors.New("graph returned an app with no usable IDs")
 	}
-	var owners, federated page
-	if err := c.do(ctx, http.MethodGet, "/applications/"+a.ID+"/owners?$select=id", nil, &owners); err != nil {
+	var err error
+	if app.SoleOwner, err = c.solelyOwned(ctx, "/applications/"+a.ID); err != nil {
 		return nil, err
 	}
-	app.SoleOwner = owners.Next == "" && len(owners.Value) == 1 && strings.EqualFold(owners.Value[0].ID, c.PrincipalID)
+	if err := c.inspectCredentials(ctx, app); err != nil {
+		return nil, err
+	}
+	return app, c.inspectPrincipal(ctx, app)
+}
 
-	if err := c.do(ctx, http.MethodGet, "/applications/"+a.ID+"/federatedIdentityCredentials", nil, &federated); err != nil {
-		return nil, err
+func (c *Client) solelyOwned(ctx context.Context, path string) (bool, error) {
+	var owners page
+	if err := c.do(ctx, http.MethodGet, path+"/owners?$select=id", nil, &owners); err != nil {
+		return false, err
 	}
-	if len(federated.Value) > 0 || federated.Next != "" {
+	return owners.Next == "" && len(owners.Value) == 1 && strings.EqualFold(owners.Value[0].ID, c.PrincipalID), nil
+}
+
+// inspectCredentials reads the controller's own credential. Any other one lets someone else sign in as the app.
+func (c *Client) inspectCredentials(ctx context.Context, app *App) error {
+	var got struct {
+		Value []federatedCredential `json:"value"`
+		Next  string                `json:"@odata.nextLink"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/applications/"+app.ObjectID+"/federatedIdentityCredentials", nil, &got); err != nil {
+		return err
+	}
+	extra := got.Next != ""
+	for _, f := range got.Value {
+		if f.Name != credentialName {
+			extra = true
+			continue
+		}
+		app.Credential = &Credential{Issuer: f.Issuer, Subject: f.Subject}
+		// Any other count leaves Audience empty, so it never matches and gets repaired.
+		if len(f.Audiences) == 1 {
+			app.Credential.Audience = f.Audiences[0]
+		}
+	}
+	if extra {
 		app.Unexpected = append(app.Unexpected, "federated credential")
 	}
-	return app, nil
+	return nil
+}
+
+// inspectPrincipal reads the service principal. It has secrets and owners of its own,
+// so access can be added there without the app showing it.
+func (c *Client) inspectPrincipal(ctx context.Context, app *App) error {
+	var got principal
+	path := "/servicePrincipals(appId='" + app.ClientID + "')?$select=id,appId,passwordCredentials,keyCredentials"
+	err := c.do(ctx, http.MethodGet, path, nil, &got)
+	if isNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !IsGUID(got.ID) {
+		return errors.New("graph returned a service principal with no usable ID")
+	}
+	app.PrincipalID = got.ID
+	if len(got.PasswordCredentials) > 0 || len(got.KeyCredentials) > 0 {
+		app.Unexpected = append(app.Unexpected, "service principal secret or certificate")
+	}
+	sole, err := c.solelyOwned(ctx, "/servicePrincipals/"+got.ID)
+	if err != nil {
+		return err
+	}
+	if !sole {
+		app.Unexpected = append(app.Unexpected, "service principal owner")
+	}
+	return nil
 }
 
 // Update puts the managed settings back. It never touches tags, so it cannot change the owner.
@@ -238,6 +384,11 @@ func (c *Client) Delete(ctx context.Context, objectID string) error {
 // Matches reports whether the app has every setting want asks for.
 func (a App) Matches(want App) bool {
 	return !a.Drifted && a.DisplayName == want.DisplayName && a.IdentifierURI == want.IdentifierURI
+}
+
+// SignInReady reports whether the app has a service principal and trusts exactly want's pod identity.
+func (a App) SignInReady(want App) bool {
+	return a.PrincipalID != "" && a.Credential != nil && want.Credential != nil && *a.Credential == *want.Credential
 }
 
 func settings(want App) application {
@@ -316,11 +467,7 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 		}
 		body = bytes.NewReader(b)
 	}
-	base := c.BaseURL
-	if base == "" {
-		base = defaultBaseURL
-	}
-	req, err := http.NewRequestWithContext(ctx, method, base+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, c.base()+path, body)
 	if err != nil {
 		return err
 	}

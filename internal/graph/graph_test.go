@@ -94,9 +94,11 @@ func TestGetReportsAddedAccessAndOwners(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/owners"):
 			_, _ = w.Write([]byte(owners))
 		case strings.HasSuffix(r.URL.Path, "/federatedIdentityCredentials"):
-			_, _ = w.Write([]byte(`{"value":[{"id":"x"}]}`))
+			_, _ = w.Write([]byte(`{"value":[{"name":"added"}]}`))
+		case strings.HasPrefix(r.URL.Path, "/servicePrincipals("):
+			_, _ = w.Write([]byte(`{"id":"` + testID + `","passwordCredentials":[{"keyId":"x"}]}`))
 		default:
-			_, _ = w.Write([]byte(`{"id":"` + testID + `","tags":["` + ownerTagPrefix + `a"],
+			_, _ = w.Write([]byte(`{"id":"` + testID + `","appId":"` + testID + `","tags":["` + ownerTagPrefix + `a"],
 				"signInAudience":"AzureADMultipleOrgs","identifierUris":["api://a"],
 				"api":{"requestedAccessTokenVersion":2,"oauth2PermissionScopes":[{}]},
 				"web":{"redirectUris":["https://x"]},"spa":{"redirectUris":[]},"passwordCredentials":[{"keyId":"x"}]}`))
@@ -106,7 +108,9 @@ func TestGetReportsAddedAccessAndOwners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"client secret", "redirect URI", "delegated scope", "federated credential"}
+	want := []string{
+		"client secret", "redirect URI", "delegated scope", "federated credential", "service principal secret or certificate",
+	}
 	if !slices.Equal(got.Unexpected, want) || !got.Drifted || !got.SoleOwner {
 		t.Errorf("got %+v, want %v, drift and a sole owner", got, want)
 	}
@@ -124,6 +128,9 @@ func TestGetReportsAddedAccessAndOwners(t *testing.T) {
 		}
 		if got.SoleOwner {
 			t.Errorf("%s: SoleOwner is true", name)
+		}
+		if !slices.Contains(got.Unexpected, "service principal owner") {
+			t.Errorf("%s: the service principal's owners were not reported", name)
 		}
 	}
 }
@@ -152,5 +159,65 @@ func TestTokenIsNotSentAcrossARedirect(t *testing.T) {
 	c := newClient(t, func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, other.URL, http.StatusFound) })
 	if _, err := c.Get(context.Background(), testID); err == nil {
 		t.Error("a redirect counted as success")
+	}
+}
+
+func TestEnableSignInDoesOnlyWhatIsMissing(t *testing.T) {
+	want := App{Credential: PodCredential("https://issuer.test", "spiffe://test.local/ns/guest-a/sa/api")}
+	other := PodCredential("https://issuer.test", "spiffe://test.local/ns/attacker/sa/api")
+	credentials := "/applications/" + testID + "/federatedIdentityCredentials"
+	for name, tc := range map[string]struct {
+		principal string
+		has       *Credential
+		calls     []string
+	}{
+		"new app":          {"", nil, []string{"POST /servicePrincipals", "POST " + credentials}},
+		"no credential":    {testID, nil, []string{"POST " + credentials}},
+		"wrong credential": {testID, other, []string{"PATCH " + credentials + "/workload-identity"}},
+		"nothing missing":  {testID, want.Credential, nil},
+	} {
+		var calls []string
+		c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+			calls = append(calls, r.Method+" "+r.URL.Path)
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if r.URL.Path == "/servicePrincipals" {
+				if owner := body["owners@odata.bind"].([]any)[0].(string); !strings.HasSuffix(owner, "/"+testID) {
+					t.Errorf("%s: owner = %q", name, owner)
+				}
+			} else if body["subject"] != want.Credential.Subject || body["audiences"].([]any)[0] != "api://AzureADTokenExchange" {
+				t.Errorf("%s: credential = %v", name, body)
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"` + testID + `"}`))
+		})
+		got := &App{ObjectID: testID, ClientID: testID, PrincipalID: tc.principal, Credential: tc.has}
+		if err := c.EnableSignIn(context.Background(), got, want); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !slices.Equal(calls, tc.calls) || got.PrincipalID != testID {
+			t.Errorf("%s: calls = %v, want %v", name, calls, tc.calls)
+		}
+	}
+}
+
+func TestCredentialWithAnyOtherAudienceNeverMatches(t *testing.T) {
+	want := App{Credential: PodCredential("https://i", "spiffe://s")}
+	for name, audiences := range map[string]string{
+		"right": `["api://AzureADTokenExchange"]`,
+		"none":  `[]`,
+		"wrong": `["x"]`,
+		"two":   `["api://AzureADTokenExchange","x"]`,
+	} {
+		c := newClient(t, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"value":[{"name":"workload-identity","issuer":"https://i","subject":"spiffe://s","audiences":` + audiences + `}]}`))
+		})
+		got := App{ObjectID: testID, PrincipalID: testID}
+		if err := c.inspectCredentials(context.Background(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.SignInReady(want) != (name == "right") {
+			t.Errorf("%s: SignInReady = %v", name, got.SignInReady(want))
+		}
 	}
 }

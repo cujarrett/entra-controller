@@ -31,9 +31,10 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          EntraApp is one Entra app registration. It has no spec, because the controller derives
-          the Entra name and URI from this object's namespace and name.
-          A team can then never ask for an app that carries another team's name.
+          EntraApp is one Entra app registration that one pod identity can sign in as.
+          It has no spec, because the controller derives the Entra name, the URI and the trusted
+          service account from this object's namespace and name.
+          A team can then never ask for another team's app, or let another team's pod sign in.
         properties:
           apiVersion:
             description: |-
@@ -134,6 +135,10 @@ spec:
                 description: observedGeneration is the generation the conditions describe.
                 format: int64
                 type: integer
+              principalID:
+                description: principalID is the object ID of the app's service principal,
+                  which role grants name.
+                type: string
             type: object
         type: object
         x-kubernetes-validations:

@@ -32,7 +32,7 @@ const (
 	settlePeriod = 5 * time.Minute
 
 	// settleRetry is how often it looks again inside that window.
-	settleRetry = 15 * time.Second
+	settleRetry = 3 * time.Second
 )
 
 // Graph is the part of Microsoft Graph the reconciler uses. Tests swap in a fake.
@@ -41,6 +41,7 @@ type Graph interface {
 	Find(ctx context.Context, identifierURI string) (*graph.App, error)
 	Create(ctx context.Context, want graph.App) (*graph.App, error)
 	Update(ctx context.Context, objectID string, want graph.App) error
+	EnableSignIn(ctx context.Context, got *graph.App, want graph.App) error
 	Delete(ctx context.Context, objectID string) error
 }
 
@@ -56,6 +57,9 @@ type EntraAppReconciler struct {
 	TenantID string
 	// NamespacePrefix limits which Kubernetes namespaces may have Entra apps.
 	NamespacePrefix string
+	// Issuer and TrustDomain make up the pod identity each app trusts.
+	Issuer      string
+	TrustDomain string
 }
 
 // +kubebuilder:rbac:groups=entra.local.lab,resources=entraapps,verbs=get;list;watch;update;patch
@@ -106,10 +110,10 @@ func (r *EntraAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		// The message leaves out the real owner, because app teams can read it.
 		msg := fmt.Sprintf("An Entra app that this object does not own already uses the name %q", want.DisplayName)
 		r.event(&app, corev1.EventTypeWarning, "Conflict", "Lookup", msg)
-		app.Status.ObjectID, app.Status.ClientID = "", ""
+		setIDs(&app, &graph.App{})
 		return ctrl.Result{RequeueAfter: resyncPeriod}, r.setReady(ctx, &app, metav1.ConditionFalse, "Conflict", msg)
 	}
-	app.Status.ObjectID, app.Status.ClientID = got.ObjectID, got.ClientID
+	setIDs(&app, got)
 
 	if !got.Matches(want) {
 		if err := r.Graph.Update(ctx, got.ObjectID, want); err != nil {
@@ -117,9 +121,24 @@ func (r *EntraAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 		r.event(&app, corev1.EventTypeWarning, "Repaired", "Update", "Put changed Entra settings back")
 	}
+	if !got.SignInReady(want) {
+		// A missing credential soon after a create is only the setup finishing. A different one is never that.
+		changed := got.Credential != nil && *got.Credential != *want.Credential
+		if err := r.Graph.EnableSignIn(ctx, got, want); err != nil {
+			return r.failed(ctx, &app, err)
+		}
+		setIDs(&app, got)
+		if changed || !settling(&app) {
+			r.event(&app, corev1.EventTypeWarning, "Repaired", "Update", "Put the app's pod sign-in back")
+		}
+	}
 	// The controller reports added access rather than removing it, so there is evidence to look at.
 	if len(got.Unexpected) > 0 {
 		msg := "Someone added access to this app in Entra: " + strings.Join(got.Unexpected, ", ")
+		// Entra can show a new service principal before its owner, so look again before raising a warning.
+		if settling(&app) {
+			return ctrl.Result{RequeueAfter: settleRetry}, r.setReady(ctx, &app, metav1.ConditionFalse, "UnexpectedAccess", msg)
+		}
 		r.event(&app, corev1.EventTypeWarning, "UnexpectedAccess", "Lookup", msg)
 		return ctrl.Result{RequeueAfter: resyncPeriod}, r.setReady(ctx, &app, metav1.ConditionFalse, "UnexpectedAccess", msg)
 	}
@@ -131,7 +150,7 @@ func (r *EntraAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 func (r *EntraAppReconciler) create(ctx context.Context, app *entrav1alpha1.EntraApp, want graph.App) (ctrl.Result, error) {
 	now := metav1.Now()
 	app.Status.CreateStartedAt = &now
-	app.Status.ObjectID, app.Status.ClientID = "", ""
+	setIDs(app, &graph.App{})
 	if err := r.setReady(ctx, app, metav1.ConditionFalse, "Creating", "Creating the Entra app"); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -145,8 +164,13 @@ func (r *EntraAppReconciler) create(ctx context.Context, app *entrav1alpha1.Entr
 		}
 		return r.failed(ctx, app, err)
 	}
-	app.Status.ObjectID, app.Status.ClientID = created.ObjectID, created.ClientID
+	setIDs(app, created)
 	r.event(app, corev1.EventTypeNormal, "Created", "Create", "Created the Entra app")
+	err = r.Graph.EnableSignIn(ctx, created, want)
+	setIDs(app, created)
+	if err != nil {
+		return r.failed(ctx, app, err)
+	}
 	return r.ready(ctx, app)
 }
 
@@ -194,7 +218,7 @@ func (r *EntraAppReconciler) sharedOwner(ctx context.Context, app *entrav1alpha1
 	}
 	msg := "The Entra app with this name has an owner other than this controller. A person needs to check it"
 	r.event(app, corev1.EventTypeWarning, "UnexpectedOwner", "Lookup", msg)
-	app.Status.ObjectID, app.Status.ClientID = "", ""
+	setIDs(app, &graph.App{})
 	return ctrl.Result{RequeueAfter: resyncPeriod}, r.setReady(ctx, app, metav1.ConditionFalse, "UnexpectedOwner", msg)
 }
 
@@ -232,7 +256,13 @@ func (r *EntraAppReconciler) desired(app *entrav1alpha1.EntraApp) graph.App {
 		DisplayName:   name,
 		IdentifierURI: "api://" + r.TenantID + "/" + name,
 		Owner:         r.Cluster + "/" + app.Namespace + "/" + app.Name,
+		// Only a pod in this namespace, running as the service account with this name, can sign in.
+		Credential: graph.PodCredential(r.Issuer, "spiffe://"+r.TrustDomain+"/ns/"+app.Namespace+"/sa/"+app.Name),
 	}
+}
+
+func setIDs(app *entrav1alpha1.EntraApp, from *graph.App) {
+	app.Status.ObjectID, app.Status.ClientID, app.Status.PrincipalID = from.ObjectID, from.ClientID, from.PrincipalID
 }
 
 func (r *EntraAppReconciler) ready(ctx context.Context, app *entrav1alpha1.EntraApp) (ctrl.Result, error) {
@@ -242,8 +272,13 @@ func (r *EntraAppReconciler) ready(ctx context.Context, app *entrav1alpha1.Entra
 // failed reports an error and picks when to try again.
 // The full error goes to the log. Status gets a fixed message, because app teams can read it.
 func (r *EntraAppReconciler) failed(ctx context.Context, app *entrav1alpha1.EntraApp, err error) (ctrl.Result, error) {
-	statusErr := r.setReady(ctx, app, metav1.ConditionFalse, "EntraError", "Entra refused or did not answer. The controller log has details")
 	var refused *graph.Error
+	if settling(app) && errors.As(err, &refused) && refused.MaybeTooSoon() {
+		ctrl.LoggerFrom(ctx).Info("Entra has not finished creating the app", "answer", err.Error())
+		msg := "Waiting for Entra to finish creating the app"
+		return ctrl.Result{RequeueAfter: settleRetry}, r.setReady(ctx, app, metav1.ConditionFalse, "Settling", msg)
+	}
+	statusErr := r.setReady(ctx, app, metav1.ConditionFalse, "EntraError", "Entra refused or did not answer. The controller log has details")
 	if errors.As(err, &refused) && refused.RetryAfter > 0 {
 		ctrl.LoggerFrom(ctx).Info("Entra asked for a pause", "seconds", refused.RetryAfter.Seconds())
 		return ctrl.Result{RequeueAfter: refused.RetryAfter}, statusErr

@@ -12,6 +12,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -20,8 +21,9 @@ import (
 )
 
 const (
-	testTenant = "11111111-1111-1111-1111-111111111111"
-	victimID   = "99999999-9999-9999-9999-999999999999"
+	testTenant  = "11111111-1111-1111-1111-111111111111"
+	victimID    = "99999999-9999-9999-9999-999999999999"
+	principalID = "00000000-0000-0000-0002-000000000001"
 )
 
 // fakeGraph keeps apps in memory. hidden makes it answer "not found", as Entra can after a create.
@@ -33,6 +35,8 @@ type fakeGraph struct {
 	deleteErr error
 	// createErr is what only Create returns.
 	createErr error
+	// signInErr is what only EnableSignIn returns.
+	signInErr error
 	calls     int
 	creates   int
 }
@@ -83,6 +87,16 @@ func (f *fakeGraph) Update(_ context.Context, id string, want graph.App) error {
 	return f.err
 }
 
+func (f *fakeGraph) EnableSignIn(_ context.Context, got *graph.App, want graph.App) error {
+	f.calls++
+	if f.signInErr != nil {
+		return f.signInErr
+	}
+	got.PrincipalID, got.Credential = principalID, want.Credential
+	f.apps[got.ObjectID] = *got
+	return f.err
+}
+
 func (f *fakeGraph) Delete(_ context.Context, id string) error {
 	f.calls++
 	if f.deleteErr != nil {
@@ -106,6 +120,7 @@ var _ = Describe("EntraApp controller", func() {
 		fake = &fakeGraph{apps: map[string]graph.App{}}
 		r = &EntraAppReconciler{
 			Client: k8sClient, Graph: fake, Cluster: "test", TenantID: testTenant, NamespacePrefix: "guest-",
+			Issuer: "https://issuer.test", TrustDomain: "test.local",
 		}
 	})
 
@@ -152,6 +167,8 @@ var _ = Describe("EntraApp controller", func() {
 		app := fake.apps[get(key).Status.ObjectID]
 		Expect(app.DisplayName).To(Equal("platform-" + namespace + "-api"))
 		Expect(app.Owner).To(Equal("test/" + namespace + "/api"))
+		Expect(app.Credential).To(Equal(graph.PodCredential("https://issuer.test", "spiffe://test.local/ns/"+namespace+"/sa/api")))
+		Expect(get(key).Status.PrincipalID).To(Equal(principalID))
 
 		before := get(key).Generation
 		Expect(k8sClient.Delete(ctx, get(key))).To(Succeed())
@@ -283,6 +300,12 @@ var _ = Describe("EntraApp controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		fake.deleteErr = &graph.Error{Status: 404}
 		Expect(k8sClient.Delete(ctx, get(key))).To(Succeed())
+		result, err := reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(settleRetry))
+		Expect(gone(key)).To(BeFalse())
+
+		settle(key)
 		_, err = reconcile(key)
 		Expect(err).To(HaveOccurred())
 		Expect(gone(key)).To(BeFalse())
@@ -312,6 +335,45 @@ var _ = Describe("EntraApp controller", func() {
 		Expect(fake.apps[id].Drifted).To(BeFalse())
 	})
 
+	It("is not ready until the pod can be trusted, and never makes a second app", func() {
+		fake.signInErr = &graph.Error{Status: 403}
+		key := create(namespace)
+		result, err := reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(settleRetry))
+		Expect(reason(key)).To(Equal("Settling"))
+		Expect(get(key).Status.ClientID).NotTo(BeEmpty())
+
+		// Past the settle window the same answer is a real problem.
+		settle(key)
+		_, err = reconcile(key)
+		Expect(err).To(HaveOccurred())
+		Expect(reason(key)).To(Equal("EntraError"))
+
+		fake.signInErr = nil
+		_, err = reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reason(key)).To(Equal("Synced"))
+		Expect(fake.creates).To(Equal(1))
+	})
+
+	It("puts back a credential that someone pointed at another pod", func() {
+		key := create(namespace)
+		_, err := reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		id := get(key).Status.ObjectID
+		app := fake.apps[id]
+		want := app.Credential
+		app.Credential = graph.PodCredential("https://issuer.test", "spiffe://test.local/ns/attacker/sa/api")
+		fake.apps[id] = app
+		recorder := events.NewFakeRecorder(5)
+		r.Recorder = recorder
+		_, err = reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fake.apps[id].Credential).To(Equal(want))
+		Expect(recorder.Events).To(Receive(ContainSubstring("Repaired")))
+	})
+
 	It("turns not ready when someone adds access", func() {
 		key := create(namespace)
 		_, err := reconcile(key)
@@ -320,9 +382,19 @@ var _ = Describe("EntraApp controller", func() {
 		app := fake.apps[id]
 		app.Unexpected = []string{"client secret"}
 		fake.apps[id] = app
+		recorder := events.NewFakeRecorder(5)
+		r.Recorder = recorder
+		result, err := reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reason(key)).To(Equal("UnexpectedAccess"))
+		Expect(result.RequeueAfter).To(Equal(settleRetry))
+		Expect(recorder.Events).NotTo(Receive())
+
+		settle(key)
 		_, err = reconcile(key)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(reason(key)).To(Equal("UnexpectedAccess"))
+		Expect(recorder.Events).To(Receive(ContainSubstring("client secret")))
 	})
 
 	It("keeps error details out of status, and retries a refused create at once", func() {

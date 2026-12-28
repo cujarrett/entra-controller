@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -34,7 +35,8 @@ func init() {
 }
 
 func main() {
-	var metricsAddr, probeAddr, tenantID, clientID, principalID, cluster, namespacePrefix, spiffeSocket string
+	var metricsAddr, probeAddr, tenantID, clientID, principalID, cluster, namespacePrefix string
+	var spiffeSocket, issuer, trustDomain string
 	var leaderElect bool
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
 		"Address for HTTPS metrics, such as :8443. 0 turns them off.")
@@ -47,6 +49,9 @@ func main() {
 	flag.StringVar(&cluster, "cluster-name", "", "This cluster's name, recorded on each app. Required.")
 	flag.StringVar(&namespacePrefix, "namespace-prefix", "",
 		"Only namespaces starting with this may have Entra apps, such as guest-. Required.")
+	flag.StringVar(&issuer, "oidc-issuer", "",
+		"HTTPS address of SPIRE's OIDC endpoint, which Entra checks pod identities against. Required.")
+	flag.StringVar(&trustDomain, "spiffe-trust-domain", "", "SPIFFE trust domain of the pods. Required.")
 	flag.StringVar(&spiffeSocket, "spiffe-socket", "/var/run/secrets/spiffe.io/api.sock",
 		"The SPIRE agent's Workload API socket.")
 	opts := zap.Options{}
@@ -63,6 +68,11 @@ func main() {
 	}
 	if cluster == "" || namespacePrefix == "" {
 		setupLog.Info("--cluster-name and --namespace-prefix are required")
+		os.Exit(1)
+	}
+
+	if !strings.HasPrefix(issuer, "https://") || trustDomain == "" {
+		setupLog.Info("--oidc-issuer must start with https://, and --spiffe-trust-domain is required")
 		os.Exit(1)
 	}
 
@@ -101,6 +111,8 @@ func main() {
 		Cluster:         cluster,
 		TenantID:        tenantID,
 		NamespacePrefix: namespacePrefix,
+		Issuer:          issuer,
+		TrustDomain:     trustDomain,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "entraapp")
 		os.Exit(1)
