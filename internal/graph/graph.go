@@ -75,8 +75,13 @@ type Error struct {
 func (e *Error) Error() string { return fmt.Sprintf("graph returned %d %s", e.Status, e.Code) }
 
 // Denied reports whether Graph turned the call away before doing any work.
+// Status 400 counts. Entra gives it for a few seconds when a deleted app's URI is used again.
 func (e *Error) Denied() bool {
-	return e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden || e.Status == http.StatusTooManyRequests
+	switch e.Status {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+		return true
+	}
+	return false
 }
 
 // Client talks to Microsoft Graph.

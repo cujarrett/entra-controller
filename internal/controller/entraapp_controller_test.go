@@ -31,6 +31,8 @@ type fakeGraph struct {
 	err    error
 	// deleteErr is what only Delete returns.
 	deleteErr error
+	// createErr is what only Create returns.
+	createErr error
 	calls     int
 	creates   int
 }
@@ -61,6 +63,9 @@ func (f *fakeGraph) Create(_ context.Context, want graph.App) (*graph.App, error
 	f.calls++
 	if f.err != nil {
 		return nil, f.err
+	}
+	if f.createErr != nil {
+		return nil, f.createErr
 	}
 	f.creates++
 	want.ObjectID = fmt.Sprintf("00000000-0000-0000-0000-%012d", f.creates)
@@ -330,6 +335,29 @@ var _ = Describe("EntraApp controller", func() {
 		_, err = reconcile(key)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(fake.creates).To(Equal(1))
+	})
+
+	// Entra answers 400 for a few seconds when an app with the same URI was just deleted.
+	It("creates on the next try after Entra refuses a reused name", func() {
+		fake.createErr = &graph.Error{Status: 400, Code: "Request_BadRequest"}
+		key := create(namespace)
+		_, err := reconcile(key)
+		Expect(err).To(HaveOccurred())
+		fake.createErr = nil
+		_, err = reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reason(key)).To(Equal("Synced"))
+	})
+
+	It("waits after a create whose answer was lost", func() {
+		fake.createErr = errors.New("connection reset")
+		key := create(namespace)
+		_, err := reconcile(key)
+		Expect(err).To(HaveOccurred())
+		fake.createErr = nil
+		_, err = reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reason(key)).To(Equal("Settling"))
 	})
 
 	It("waits as long as Entra asks", func() {
