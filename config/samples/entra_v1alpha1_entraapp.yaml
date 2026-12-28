@@ -1,0 +1,5 @@
+apiVersion: entra.local.lab/v1alpha1
+kind: EntraApp
+metadata:
+  name: demo-api
+  namespace: guest-demo
