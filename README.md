@@ -1,0 +1,43 @@
+# entra-controller
+
+Entra app registrations as Kubernetes resources.
+
+```yaml
+apiVersion: entra.local.lab/v1alpha1
+kind: EntraApp
+metadata:
+  name: demo-api
+  namespace: guest-demo
+```
+
+The controller makes one Entra app registration for each `EntraApp`. The app takes its name and URI from the object's namespace and name. `Ready` turns `True` once Entra matches.
+
+## What it does
+
+- **Create:** registers the app and tags it with the cluster, namespace and name that own it.
+- **Drift:** every 5 minutes, puts its settings back.
+- **Conflict:** leaves alone an app that another object owns, or one made by hand.
+- **Delete:** removes the app with the object, but only if that object owns it. Entra keeps it for 30 days.
+
+## Security
+
+- **Sign-in:** trades the pod's SPIFFE identity for a Microsoft Graph token. It has no client secret.
+- **Permission:** `Application.ReadWrite.OwnedBy`, which covers only apps the controller owns.
+- **Namespaces:** `--namespace-prefix` names which ones may have apps. It is required.
+- **Ownership:** it acts on an app only when the owner tag matches and it is the app's only owner in Entra.
+- **Added access:** a secret, certificate, redirect URI, scope or federated credential added in Entra turns `Ready` to `False`.
+- **Errors:** `status` holds a fixed message. The controller log has the details.
+
+## Flags
+
+| Flag | Value |
+|---|---|
+| `--entra-tenant-id` | The tenant |
+| `--entra-client-id` | The controller's own app |
+| `--entra-principal-id` | The controller's own service principal, which owns each app it creates |
+| `--cluster-name` | Recorded on each app, so clusters sharing a tenant stay apart |
+| `--namespace-prefix` | Such as `guest-` |
+
+## Development
+
+`make test` runs the tests against a local API server and a fake Entra. `make lint` runs the linter.
