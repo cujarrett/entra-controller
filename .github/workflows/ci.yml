@@ -45,3 +45,19 @@ jobs:
 
       - name: Test
         run: make test
+
+  build-and-push:
+    needs: [lint, test]
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: cujarrett/homelab/.github/workflows/build-image.yml@main
+    with:
+      image: ghcr.io/cujarrett/entra-controller
+      tags: |
+        ghcr.io/cujarrett/entra-controller:main
+        ghcr.io/cujarrett/entra-controller:sha-${{ github.sha }}
+      cache-scope: entra-controller
