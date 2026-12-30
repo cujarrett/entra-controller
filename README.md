@@ -1,18 +1,24 @@
-# entra-controller
+<h1 align="center">entra-controller</h1>
 
-Entra app registrations, and the roles they hold, as Kubernetes resources.
+<p align="center">
+  Microsoft Entra apps, roles and grants as Kubernetes resources.<br>
+  Pods sign in with their SPIFFE identity.<br>
+  No client secrets.
+</p>
+
+<p align="center">
+  <a href="https://github.com/cujarrett/entra-controller/actions/workflows/ci.yml"><img src="https://github.com/cujarrett/entra-controller/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+</p>
 
 ```yaml
+# Register demo-api in Entra.
 apiVersion: entra.local.lab/v1alpha1
 kind: EntraApp
 metadata:
   name: demo-api
   namespace: guest-demo
-```
-
-The controller makes one Entra app registration for each `EntraApp`. Its name in Entra is `platform-<namespace>/<name>`, and its URI is `api://<tenant>/platform-<namespace>/<name>`. One pod identity can sign in as it: the service account with the same name, in the same namespace. `Ready` turns `True` once Entra matches. Sign-in can take a little longer.
-
-```yaml
+---
+# It offers one role.
 apiVersion: entra.local.lab/v1alpha1
 kind: EntraAppRole
 metadata:
@@ -22,6 +28,7 @@ spec:
   appName: demo-api
   name: Data.Read
 ---
+# orders-api, from another namespace, gets that role.
 apiVersion: entra.local.lab/v1alpha1
 kind: EntraGrant
 metadata:
@@ -35,21 +42,23 @@ spec:
     name: read
 ```
 
-An `EntraAppRole` is one role that an app offers. An `EntraGrant` gives that role to one caller, from any namespace. Both sit in the namespace that owns the role, so that team decides who gets in.
+The pod `orders-api` can now call `demo-api` with a token from Entra:
 
-`Ready` on a grant means Entra accepted it. Sign-in can take several minutes longer.
-
-### Shared roles
-
-Some apps serve every team, and no `EntraApp` stands for them. The operator can let teams add roles to one with `--shared-role`:
-
-```text
---shared-role=temporal-writer=<application object ID>,<service principal object ID>,Temporal.{name}.write
+```mermaid
+flowchart LR
+  controller["entra-controller"] -- "app, role, grant" --> entra["Microsoft Entra"]
+  pod["orders-api pod"] -- "1. SPIFFE identity" --> entra
+  entra -- "2. token with Data.Read" --> pod
+  pod -- "3. token" --> api["demo-api"]
 ```
 
-A team then sets `sharedRole: temporal-writer` in place of `appName`. Its `name` must be the namespace's own name. In the namespace `orders`, the app offers `Temporal.orders.write`.
+## Resources
 
-Delete every role of a kind before you remove its flag. Without the flag, the controller can't tell which app holds them.
+An `EntraApp` is one app registration. Its name in Entra is `platform-<namespace>/<name>`, and its URI is `api://<tenant>/platform-<namespace>/<name>`. One pod identity can sign in as it: the service account with the same name, in the same namespace.
+
+An `EntraAppRole` is one role that an app offers. An `EntraGrant` gives that role to one caller, from any namespace. Both sit in the namespace that owns the role, so that team decides who gets in.
+
+`Ready` turns `True` once Entra accepts the change. Sign-in can take a little longer after a new app, and several minutes longer after a grant.
 
 ## What it does
 
@@ -61,6 +70,18 @@ Delete every role of a kind before you remove its flag. Without the flag, the co
 - **Conflict:** leaves alone an app that another object owns, or one made by hand.
 - **Delete:** removes the app and its service principal with the object, but only if that object owns it. Entra keeps both for 30 days.
 
+## Shared roles
+
+Some apps serve every team, and no `EntraApp` stands for them. The operator can let teams add roles to one with `--shared-role`:
+
+```text
+--shared-role=temporal-writer=<application object ID>,<service principal object ID>,Temporal.{name}.write
+```
+
+A team then sets `sharedRole: temporal-writer` in place of `appName`. Its `name` must be the namespace's own name. In the namespace `orders`, the app offers `Temporal.orders.write`.
+
+Delete every role of a kind before you remove its flag. Without the flag, the controller can't tell which app holds them.
+
 ## Security
 
 - **Sign-in:** trades the pod's SPIFFE identity for a Microsoft Graph token. It has no client secret.
@@ -70,7 +91,6 @@ Delete every role of a kind before you remove its flag. Without the flag, the co
 - **Namespaces:** `--namespace-prefix` names which ones may have apps. It is required.
 - **Ownership:** it acts on an app only when Entra records that it created the app, the owner tag matches, and it is the app's only owner. Anyone in the tenant can copy a tag, but only Entra can write who created an app. A service principal gets or gives a role only when it passes the same check.
 - **Tokens:** Entra issues a token for an app only to a caller that holds one of its roles.
-- **Limits:** the controller sets no cap per namespace. See [Limits](#limits).
 - **Added access:** a secret, certificate, redirect URI, scope, role, owner or second federated credential added in Entra turns `Ready` to `False`.
 - **Errors:** `status` holds a fixed message. The controller log has the details.
 
