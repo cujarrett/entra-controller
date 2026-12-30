@@ -25,7 +25,6 @@ const (
 	temporalAppID = "00000000-0000-0000-0003-000000000002"
 
 	testCluster = "test"
-	guestPrefix = "guest-"
 	writerKind  = "temporal-writer"
 	ordersName  = "orders"
 	dataRead    = "Data.Read"
@@ -125,7 +124,7 @@ var _ = Describe("EntraGrant controller", func() {
 		mine := graph.App{IdentifierURI: identifierURI(testTenant, namespace, apiName), Owner: owner(testCluster, namespace, apiName), SoleOwner: true}
 		fake = &fakeGrants{apps: map[string]graph.App{principalID: mine}, grants: map[string]graph.Grant{}}
 		r = &EntraGrantReconciler{
-			Client: k8sClient, Graph: fake, Cluster: testCluster, TenantID: testTenant, NamespacePrefix: guestPrefix,
+			Client: k8sClient, Graph: fake, Cluster: testCluster, TenantID: testTenant,
 			SharedRoles: sharedRoles,
 		}
 	})
@@ -249,18 +248,6 @@ var _ = Describe("EntraGrant controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(fake.grants).To(BeEmpty())
 		Expect(gone(key)).To(BeTrue())
-	})
-
-	It("never calls Entra for a namespace outside the prefix", func() {
-		key := create("default")
-		_, err := reconcile(key)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(reason(key)).To(Equal("NamespaceNotAllowed"))
-		r.NamespacePrefix = ""
-		_, err = reconcile(key)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(fake.calls).To(BeZero())
-		Expect(k8sClient.Delete(ctx, get(key))).To(Succeed())
 	})
 
 	It("waits for the app before it calls Entra", func() {

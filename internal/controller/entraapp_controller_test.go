@@ -133,7 +133,7 @@ var _ = Describe("EntraApp controller", func() {
 		Expect(k8sClient.Create(ctx, &corev1.Namespace{Name: namespace})).To(Succeed())
 		fake = &fakeGraph{apps: map[string]graph.App{}}
 		r = &EntraAppReconciler{
-			Client: k8sClient, Graph: fake, Cluster: testCluster, TenantID: testTenant, NamespacePrefix: guestPrefix,
+			Client: k8sClient, Graph: fake, Cluster: testCluster, TenantID: testTenant,
 			Issuer: "https://issuer.test", TrustDomain: "test.local",
 		}
 	})
@@ -193,20 +193,6 @@ var _ = Describe("EntraApp controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(fake.apps).To(BeEmpty())
 		Expect(gone(key)).To(BeTrue())
-	})
-
-	It("never calls Entra for a namespace outside the prefix", func() {
-		key := create("default")
-		_, err := reconcile(key)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(reason(key)).To(Equal("NamespaceNotAllowed"))
-
-		r.NamespacePrefix = ""
-		_, err = reconcile(key)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(reason(key)).To(Equal("NamespaceNotAllowed"))
-		Expect(fake.calls).To(BeZero())
-		Expect(k8sClient.Delete(ctx, get(key))).To(Succeed())
 	})
 
 	DescribeTable("leaves an app it does not own alone, even on delete", func(owner string) {

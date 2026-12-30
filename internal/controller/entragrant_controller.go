@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -50,9 +49,8 @@ type EntraGrantReconciler struct {
 	Graph    GrantGraph
 	Recorder events.EventRecorder
 
-	Cluster         string
-	TenantID        string
-	NamespacePrefix string
+	Cluster  string
+	TenantID string
 	// SharedRoles holds each kind of shared role by name.
 	SharedRoles map[string]SharedRole
 }
@@ -69,12 +67,6 @@ func (r *EntraGrantReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if !grant.DeletionTimestamp.IsZero() {
 		return r.finalize(ctx, &grant)
 	}
-	// An empty prefix would match every namespace, so it matches none.
-	if r.NamespacePrefix == "" || !strings.HasPrefix(grant.Namespace, r.NamespacePrefix) {
-		msg := "This controller does not manage Entra grants for this namespace"
-		return ctrl.Result{}, r.setReady(ctx, &grant, metav1.ConditionFalse, "NamespaceNotAllowed", msg)
-	}
-
 	role, caller, target, err := r.named(ctx, &grant)
 	if err != nil {
 		return ctrl.Result{}, err

@@ -62,8 +62,6 @@ type EntraAppReconciler struct {
 	Cluster string
 	// TenantID goes into each identifier URI. Entra's default policy refuses a URI without it.
 	TenantID string
-	// NamespacePrefix limits which Kubernetes namespaces may have Entra apps.
-	NamespacePrefix string
 	// Issuer and TrustDomain make up the pod identity each app trusts.
 	Issuer      string
 	TrustDomain string
@@ -84,12 +82,6 @@ func (r *EntraAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	if !app.DeletionTimestamp.IsZero() {
 		return r.finalize(ctx, &app)
-	}
-
-	// An empty prefix would match every namespace, so it matches none.
-	if r.NamespacePrefix == "" || !strings.HasPrefix(app.Namespace, r.NamespacePrefix) {
-		msg := "This controller does not manage Entra apps for this namespace"
-		return ctrl.Result{}, r.setReady(ctx, &app, metav1.ConditionFalse, "NamespaceNotAllowed", msg)
 	}
 
 	// The finalizer goes on before the first Entra call, so no app can outlive its object.

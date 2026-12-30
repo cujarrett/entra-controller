@@ -46,8 +46,7 @@ type EntraAppRoleReconciler struct {
 	Graph    RoleGraph
 	Recorder events.EventRecorder
 
-	Cluster         string
-	NamespacePrefix string
+	Cluster string
 	// SharedRoles holds each kind of shared role by name.
 	SharedRoles map[string]SharedRole
 }
@@ -63,10 +62,6 @@ func (r *EntraAppRoleReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	if !role.DeletionTimestamp.IsZero() {
 		return r.finalize(ctx, &role)
-	}
-	if !r.allowed(role.Namespace) {
-		msg := "This controller does not manage Entra roles for this namespace"
-		return ctrl.Result{}, r.setReady(ctx, &role, metav1.ConditionFalse, "NamespaceNotAllowed", msg)
 	}
 	if reason, msg, ok := checkName(&role); !ok {
 		return ctrl.Result{}, r.setReady(ctx, &role, metav1.ConditionFalse, reason, msg)
@@ -238,10 +233,6 @@ func (r *EntraAppRoleReconciler) finalize(ctx context.Context, role *entrav1alph
 	return ctrl.Result{RequeueAfter: grantRecheck}, nil
 }
 
-func (r *EntraAppRoleReconciler) allowed(namespace string) bool {
-	return r.NamespacePrefix != "" && strings.HasPrefix(namespace, r.NamespacePrefix)
-}
-
 func (r *EntraAppRoleReconciler) app(ctx context.Context, role *entrav1alpha1.EntraAppRole) (*entrav1alpha1.EntraApp, error) {
 	var app entrav1alpha1.EntraApp
 	if err := r.Get(ctx, client.ObjectKey{Namespace: role.Namespace, Name: role.Spec.AppName}, &app); err != nil {
@@ -284,7 +275,7 @@ func (r *EntraAppRoleReconciler) wanted(ctx context.Context, role *entrav1alpha1
 	found := map[string]entrav1alpha1.EntraAppRole{}
 	for _, other := range all.Items {
 		_, _, nameOK := checkName(&other)
-		if !other.DeletionTimestamp.IsZero() || !r.allowed(other.Namespace) || !nameOK || !r.sameApp(&other, role) {
+		if !other.DeletionTimestamp.IsZero() || !nameOK || !r.sameApp(&other, role) {
 			continue
 		}
 		value := strings.ToLower(r.desired(&other).Value)

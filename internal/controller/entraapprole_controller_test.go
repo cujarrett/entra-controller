@@ -93,7 +93,7 @@ var _ = Describe("EntraAppRole controller", func() {
 		namespace = fmt.Sprintf("guest-r%d", count)
 		Expect(k8sClient.Create(ctx, &corev1.Namespace{Name: namespace})).To(Succeed())
 		fake = &fakeRoles{apps: map[string]graph.App{temporalAppID: {ObjectID: temporalAppID, Roles: []graph.Role{admin}}}}
-		r = &EntraAppRoleReconciler{Client: k8sClient, Graph: fake, Cluster: testCluster, NamespacePrefix: guestPrefix, SharedRoles: sharedRoles}
+		r = &EntraAppRoleReconciler{Client: k8sClient, Graph: fake, Cluster: testCluster, SharedRoles: sharedRoles}
 	})
 
 	writeRole := func(ns string) string { return "Temporal." + ns + ".write" }
@@ -384,15 +384,12 @@ var _ = Describe("EntraAppRole controller", func() {
 		Expect(reason(key)).To(Equal("Settling"))
 	})
 
-	It("refuses an unknown kind of shared role, and a namespace outside the prefix", func() {
+	It("refuses an unknown kind of shared role", func() {
 		spec := shared(namespace)
 		spec.SharedRole = "admin"
 		unknown := create(namespace, "unknown", spec)
 		reconcile(unknown)
 		Expect(reason(unknown)).To(Equal("UnknownSharedRole"))
-		outside := create("default", ordersName, shared("default"))
-		reconcile(outside)
-		Expect(reason(outside)).To(Equal("NamespaceNotAllowed"))
 		Expect(fake.calls).To(BeZero())
 	})
 

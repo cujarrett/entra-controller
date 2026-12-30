@@ -34,7 +34,7 @@ func init() {
 }
 
 func main() {
-	var metricsAddr, probeAddr, tenantID, clientID, principalID, cluster, namespacePrefix string
+	var metricsAddr, probeAddr, tenantID, clientID, principalID, cluster string
 	var spiffeSocket, issuer, trustDomain string
 	var leaderElect bool
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
@@ -54,8 +54,6 @@ func main() {
 			return err
 		})
 	flag.StringVar(&cluster, "cluster-name", "", "This cluster's name, recorded on each app. Required.")
-	flag.StringVar(&namespacePrefix, "namespace-prefix", "",
-		"Only namespaces starting with this may have Entra apps, such as guest-. Required.")
 	flag.StringVar(&issuer, "oidc-issuer", "",
 		"HTTPS address of SPIRE's OIDC endpoint, which Entra checks pod identities against. Required.")
 	flag.StringVar(&trustDomain, "spiffe-trust-domain", "", "SPIFFE trust domain of the pods. Required.")
@@ -73,8 +71,8 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	if cluster == "" || namespacePrefix == "" {
-		setupLog.Info("--cluster-name and --namespace-prefix are required")
+	if cluster == "" {
+		setupLog.Info("--cluster-name is required")
 		os.Exit(1)
 	}
 
@@ -106,38 +104,35 @@ func main() {
 	graphClient := &graph.Client{Token: token.Get, PrincipalID: principalID, ClientID: clientID}
 	recorder := mgr.GetEventRecorder("entra-controller")
 	if err := (&controller.EntraAppReconciler{
-		Client:          mgr.GetClient(),
-		Graph:           graphClient,
-		Recorder:        recorder,
-		Cluster:         cluster,
-		TenantID:        tenantID,
-		NamespacePrefix: namespacePrefix,
-		Issuer:          issuer,
-		TrustDomain:     trustDomain,
-		SetupWait:       20 * time.Second,
+		Client:      mgr.GetClient(),
+		Graph:       graphClient,
+		Recorder:    recorder,
+		Cluster:     cluster,
+		TenantID:    tenantID,
+		Issuer:      issuer,
+		TrustDomain: trustDomain,
+		SetupWait:   20 * time.Second,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "entraapp")
 		os.Exit(1)
 	}
 	if err := (&controller.EntraGrantReconciler{
-		Client:          mgr.GetClient(),
-		Graph:           graphClient,
-		Recorder:        recorder,
-		Cluster:         cluster,
-		TenantID:        tenantID,
-		NamespacePrefix: namespacePrefix,
-		SharedRoles:     sharedRoles,
+		Client:      mgr.GetClient(),
+		Graph:       graphClient,
+		Recorder:    recorder,
+		Cluster:     cluster,
+		TenantID:    tenantID,
+		SharedRoles: sharedRoles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "entragrant")
 		os.Exit(1)
 	}
 	if err := (&controller.EntraAppRoleReconciler{
-		Client:          mgr.GetClient(),
-		Graph:           graphClient,
-		Recorder:        recorder,
-		Cluster:         cluster,
-		NamespacePrefix: namespacePrefix,
-		SharedRoles:     sharedRoles,
+		Client:      mgr.GetClient(),
+		Graph:       graphClient,
+		Recorder:    recorder,
+		Cluster:     cluster,
+		SharedRoles: sharedRoles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "entraapprole")
 		os.Exit(1)
@@ -153,7 +148,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	setupLog.Info("Starting manager", "cluster", cluster, "namespacePrefix", namespacePrefix)
+	setupLog.Info("Starting manager", "cluster", cluster)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)

@@ -88,7 +88,7 @@ Delete every role of a kind before you remove its flag. Without the flag, the co
 - **Permission:** `Application.ReadWrite.OwnedBy`, which covers only apps the controller owns.
 - **Grants:** an `EntraGrant` names no Entra IDs. Its role is always one from its own namespace, so it can't reach another team's role.
 - **Shared roles:** the `{name}` part must be the name of the namespace, so no team can take another team's name. The name `temporal-system` is refused, because Temporal treats a role on it as that role on every namespace. The controller must co-own the shared app and its service principal, because Entra refuses the change without it. Only one cluster may add roles to a shared app.
-- **Namespaces:** `--namespace-prefix` names which ones may have apps. It is required.
+- **Namespaces:** an object works in any namespace. Kubernetes RBAC decides who may create one.
 - **Ownership:** it acts on an app only when Entra records that it created the app, the owner tag matches, and it is the app's only owner. Anyone in the tenant can copy a tag, but only Entra can write who created an app. A service principal gets or gives a role only when it passes the same check.
 - **Tokens:** Entra issues a token for an app only to a caller that holds one of its roles.
 - **Added access:** a secret, certificate, redirect URI, scope, role, owner or second federated credential added in Entra turns `Ready` to `False`.
@@ -119,7 +119,6 @@ spec:
 | `--entra-client-id` | The controller's own app |
 | `--entra-principal-id` | The controller's own service principal, which owns each app it creates |
 | `--cluster-name` | Recorded on each app, so clusters sharing a tenant stay apart |
-| `--namespace-prefix` | Such as `guest-` |
 | `--oidc-issuer` | HTTPS address of SPIRE's OIDC endpoint |
 | `--spiffe-trust-domain` | The pods' SPIFFE trust domain |
 | `--shared-role` | Optional, and can be repeated. See [Shared roles](#shared-roles) |
