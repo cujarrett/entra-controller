@@ -7,7 +7,9 @@ rules:
 - apiGroups:
   - entra.local.lab
   resources:
+  - entraapproles
   - entraapps
+  - entragrants
   verbs:
   - get
   - list
@@ -17,13 +19,17 @@ rules:
 - apiGroups:
   - entra.local.lab
   resources:
+  - entraapproles/finalizers
   - entraapps/finalizers
+  - entragrants/finalizers
   verbs:
   - update
 - apiGroups:
   - entra.local.lab
   resources:
+  - entraapproles/status
   - entraapps/status
+  - entragrants/status
   verbs:
   - get
   - patch

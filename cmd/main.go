@@ -46,6 +46,14 @@ func main() {
 	flag.StringVar(&clientID, "entra-client-id", "", "Client ID of the controller's own Entra app. Required.")
 	flag.StringVar(&principalID, "entra-principal-id", "",
 		"Object ID of the controller's own service principal, which owns each app it creates. Required.")
+	sharedRoles := map[string]controller.SharedRole{}
+	flag.Func("shared-role", "A kind of role that every team may add to one shared app, as "+
+		"<kind>=<application object ID>,<service principal object ID>,<pattern with {name}>. Can be repeated.",
+		func(s string) error {
+			kind, role, err := controller.ParseSharedRole(s)
+			sharedRoles[kind] = role
+			return err
+		})
 	flag.StringVar(&cluster, "cluster-name", "", "This cluster's name, recorded on each app. Required.")
 	flag.StringVar(&namespacePrefix, "namespace-prefix", "",
 		"Only namespaces starting with this may have Entra apps, such as guest-. Required.")
@@ -62,7 +70,7 @@ func main() {
 	// A missing limit must stop the controller, never widen what it manages.
 	for _, id := range []string{tenantID, clientID, principalID} {
 		if !graph.IsGUID(id) {
-			setupLog.Info("--entra-tenant-id, --entra-client-id and --entra-principal-id must each be a GUID")
+			setupLog.Info("The Entra tenant, client and principal IDs must each be a GUID")
 			os.Exit(1)
 		}
 	}
@@ -104,17 +112,43 @@ func main() {
 	}
 	cancel()
 
+	graphClient := &graph.Client{Token: token.Get, PrincipalID: principalID, ClientID: clientID}
+	recorder := mgr.GetEventRecorder("entra-controller")
 	if err := (&controller.EntraAppReconciler{
 		Client:          mgr.GetClient(),
-		Graph:           &graph.Client{Token: token.Get, PrincipalID: principalID},
-		Recorder:        mgr.GetEventRecorder("entra-controller"),
+		Graph:           graphClient,
+		Recorder:        recorder,
 		Cluster:         cluster,
 		TenantID:        tenantID,
 		NamespacePrefix: namespacePrefix,
 		Issuer:          issuer,
 		TrustDomain:     trustDomain,
+		SetupWait:       20 * time.Second,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "entraapp")
+		os.Exit(1)
+	}
+	if err := (&controller.EntraGrantReconciler{
+		Client:          mgr.GetClient(),
+		Graph:           graphClient,
+		Recorder:        recorder,
+		Cluster:         cluster,
+		TenantID:        tenantID,
+		NamespacePrefix: namespacePrefix,
+		SharedRoles:     sharedRoles,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "entragrant")
+		os.Exit(1)
+	}
+	if err := (&controller.EntraAppRoleReconciler{
+		Client:          mgr.GetClient(),
+		Graph:           graphClient,
+		Recorder:        recorder,
+		Cluster:         cluster,
+		NamespacePrefix: namespacePrefix,
+		SharedRoles:     sharedRoles,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "entraapprole")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

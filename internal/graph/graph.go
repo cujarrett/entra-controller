@@ -36,7 +36,7 @@ const (
 	maxBody = 1 << 20
 
 	appFields = "id,appId,displayName,identifierUris,signInAudience,tags,api,passwordCredentials,keyCredentials," +
-		"web,spa,publicClient,isFallbackPublicClient,requiredResourceAccess,appRoles"
+		"web,spa,publicClient,isFallbackPublicClient,requiredResourceAccess,appRoles,createdByAppId"
 )
 
 // httpClient never follows a redirect, so a token only ever goes to the host it was meant for.
@@ -57,19 +57,24 @@ type App struct {
 	DisplayName   string
 	IdentifierURI string
 	// Owner is "<cluster>/<kubernetes namespace>/<name>" of the EntraApp that created it.
-	// It is empty for an app made any other way.
+	// It is empty for an app made any other way, even one that copies the tag.
 	Owner string
 	// Drifted means a setting that decides who can get a token differs from what Create sets.
 	Drifted bool
 	// SoleOwner means the controller is the app's one and only owner in Entra.
-	// Any tenant member can copy a tag, but only the controller can make an app it alone owns.
+	// Anyone else who owns the app can change it.
 	SoleOwner bool
 	// Unexpected names each kind of access that this controller never adds, such as "client secret".
 	Unexpected []string
+	// Roles is every role the app offers. EntraAppRole objects decide which ones belong.
+	Roles []Role
 
 	// PrincipalID is the object ID of the app's service principal, the identity that signs in.
 	// It is empty when the app has none yet.
 	PrincipalID string
+	// GrantRequired means only a caller that holds one of the app's roles can get a token for it.
+	// Entra's default lets every app in the tenant get one.
+	GrantRequired bool
 	// Credential is the pod identity the app trusts. It is nil when the app trusts none yet.
 	Credential *Credential
 }
@@ -118,6 +123,8 @@ type Client struct {
 	// PrincipalID is the controller's own service principal. It becomes an owner of each app,
 	// because Application.ReadWrite.OwnedBy allows changes only to apps the caller owns.
 	PrincipalID string
+	// ClientID is the controller's own client ID. Entra records it on each app the controller creates.
+	ClientID string
 	// BaseURL defaults to Graph v1.0.
 	BaseURL string
 }
@@ -133,6 +140,7 @@ type application struct {
 	Owners         []string `json:"owners@odata.bind,omitempty"`
 
 	// The controller only reads the fields below.
+	CreatedBy              string            `json:"createdByAppId,omitempty"`
 	PasswordCredentials    []json.RawMessage `json:"passwordCredentials,omitempty"`
 	KeyCredentials         []json.RawMessage `json:"keyCredentials,omitempty"`
 	Web                    *redirects        `json:"web,omitempty"`
@@ -140,7 +148,7 @@ type application struct {
 	PublicClient           *redirects        `json:"publicClient,omitempty"`
 	IsFallbackPublicClient bool              `json:"isFallbackPublicClient,omitempty"`
 	RequiredResourceAccess []json.RawMessage `json:"requiredResourceAccess,omitempty"`
-	AppRoles               []json.RawMessage `json:"appRoles,omitempty"`
+	AppRoles               []Role            `json:"appRoles,omitempty"`
 }
 
 type api struct {
@@ -156,9 +164,14 @@ type redirects struct {
 type principal struct {
 	ID     string   `json:"id,omitempty"`
 	AppID  string   `json:"appId,omitempty"`
+	Tags   []string `json:"tags,omitempty"`
 	Owners []string `json:"owners@odata.bind,omitempty"`
+	// GrantRequired is left out when false, so no call can turn it off.
+	GrantRequired bool `json:"appRoleAssignmentRequired,omitempty"`
 
 	// The controller only reads the fields below.
+	CreatedBy           string            `json:"createdByAppId,omitempty"`
+	Names               []string          `json:"servicePrincipalNames,omitempty"`
 	PasswordCredentials []json.RawMessage `json:"passwordCredentials,omitempty"`
 	KeyCredentials      []json.RawMessage `json:"keyCredentials,omitempty"`
 }
@@ -227,8 +240,8 @@ func (c *Client) Create(ctx context.Context, want App) (*App, error) {
 	if !IsGUID(got.ID) || !IsGUID(got.AppID) {
 		return nil, errors.New("graph created an app but returned no usable IDs")
 	}
-	app := toApp(got)
-	app.SoleOwner = true
+	app := c.toApp(got)
+	app.Owner, app.SoleOwner = want.Owner, true
 	return app, nil
 }
 
@@ -243,14 +256,25 @@ func (c *Client) EnableSignIn(ctx context.Context, got *App, want App) error {
 	}
 	if got.PrincipalID == "" {
 		var made principal
-		body := principal{AppID: got.ClientID, Owners: c.selfAsOwner()}
+		body := principal{
+			AppID: got.ClientID, Tags: []string{ownerTagPrefix + want.Owner}, Owners: c.selfAsOwner(), GrantRequired: true,
+		}
 		if err := c.do(ctx, http.MethodPost, "/servicePrincipals", body, &made); err != nil {
 			return err
 		}
 		if !IsGUID(made.ID) {
 			return errors.New("graph created a service principal but returned no usable ID")
 		}
-		got.PrincipalID = made.ID
+		got.PrincipalID, got.GrantRequired = made.ID, true
+	}
+	if !got.GrantRequired {
+		if !IsGUID(got.PrincipalID) {
+			return fmt.Errorf("principal ID %q is not a GUID", got.PrincipalID)
+		}
+		if err := c.do(ctx, http.MethodPatch, "/servicePrincipals/"+got.PrincipalID, principal{GrantRequired: true}, nil); err != nil {
+			return err
+		}
+		got.GrantRequired = true
 	}
 
 	path := "/applications/" + got.ObjectID + "/federatedIdentityCredentials"
@@ -282,7 +306,7 @@ func (c *Client) base() string {
 // inspect adds what Entra keeps outside the app itself: owners, service principal and federated credentials.
 // An app without an owner tag is never touched, so it needs no closer look.
 func (c *Client) inspect(ctx context.Context, a application) (*App, error) {
-	app := toApp(a)
+	app := c.toApp(a)
 	if app.Owner == "" {
 		return app, nil
 	}
@@ -338,7 +362,7 @@ func (c *Client) inspectCredentials(ctx context.Context, app *App) error {
 // so access can be added there without the app showing it.
 func (c *Client) inspectPrincipal(ctx context.Context, app *App) error {
 	var got principal
-	path := "/servicePrincipals(appId='" + app.ClientID + "')?$select=id,appId,passwordCredentials,keyCredentials"
+	path := "/servicePrincipals(appId='" + app.ClientID + "')?$select=id,appId,appRoleAssignmentRequired,passwordCredentials,keyCredentials"
 	err := c.do(ctx, http.MethodGet, path, nil, &got)
 	if isNotFound(err) {
 		return nil
@@ -349,7 +373,7 @@ func (c *Client) inspectPrincipal(ctx context.Context, app *App) error {
 	if !IsGUID(got.ID) {
 		return errors.New("graph returned a service principal with no usable ID")
 	}
-	app.PrincipalID = got.ID
+	app.PrincipalID, app.GrantRequired = got.ID, got.GrantRequired
 	if len(got.PasswordCredentials) > 0 || len(got.KeyCredentials) > 0 {
 		app.Unexpected = append(app.Unexpected, "service principal secret or certificate")
 	}
@@ -371,14 +395,25 @@ func (c *Client) Update(ctx context.Context, objectID string, want App) error {
 	return c.do(ctx, http.MethodPatch, "/applications/"+objectID, settings(want), nil)
 }
 
-// Delete moves the app to Entra's deleted items, where it can be restored for 30 days.
+// Delete moves the service principal, then the app, to Entra's deleted items for 30 days.
+// It clears got.PrincipalID once that part is done, so a retry knows.
+// The service principal goes by ID, because Entra can leave a new one behind when only its app is deleted.
 // Not found stays an error, because Entra can say it for an app created seconds ago.
 // The caller looks again, rather than leaving a live app behind.
-func (c *Client) Delete(ctx context.Context, objectID string) error {
-	if !IsGUID(objectID) {
-		return fmt.Errorf("object ID %q is not a GUID", objectID)
+func (c *Client) Delete(ctx context.Context, got *App) error {
+	if !IsGUID(got.ObjectID) {
+		return fmt.Errorf("object ID %q is not a GUID", got.ObjectID)
 	}
-	return c.do(ctx, http.MethodDelete, "/applications/"+objectID, nil, nil)
+	if got.PrincipalID != "" {
+		if !IsGUID(got.PrincipalID) {
+			return fmt.Errorf("principal ID %q is not a GUID", got.PrincipalID)
+		}
+		if err := c.do(ctx, http.MethodDelete, "/servicePrincipals/"+got.PrincipalID, nil, nil); err != nil {
+			return err
+		}
+		got.PrincipalID = ""
+	}
+	return c.do(ctx, http.MethodDelete, "/applications/"+got.ObjectID, nil, nil)
 }
 
 // Matches reports whether the app has every setting want asks for.
@@ -386,9 +421,10 @@ func (a App) Matches(want App) bool {
 	return !a.Drifted && a.DisplayName == want.DisplayName && a.IdentifierURI == want.IdentifierURI
 }
 
-// SignInReady reports whether the app has a service principal and trusts exactly want's pod identity.
+// SignInReady reports whether the app trusts exactly want's pod identity,
+// and has a service principal that only granted callers can get a token for.
 func (a App) SignInReady(want App) bool {
-	return a.PrincipalID != "" && a.Credential != nil && want.Credential != nil && *a.Credential == *want.Credential
+	return a.PrincipalID != "" && a.GrantRequired && a.Credential != nil && want.Credential != nil && *a.Credential == *want.Credential
 }
 
 func settings(want App) application {
@@ -400,13 +436,14 @@ func settings(want App) application {
 	}
 }
 
-func toApp(a application) *App {
+func (c *Client) toApp(a application) *App {
 	out := &App{
 		ObjectID:    a.ID,
 		ClientID:    a.AppID,
 		DisplayName: a.DisplayName,
-		Owner:       ownerOf(a.Tags),
+		Owner:       c.ownerOf(a.CreatedBy, a.Tags),
 		Unexpected:  unexpected(a),
+		Roles:       a.AppRoles,
 		Drifted: a.SignInAudience != singleTenant || len(a.IdentifierURIs) != 1 ||
 			a.API == nil || a.API.RequestedAccessTokenVersion != tokenVersion,
 	}
@@ -431,7 +468,6 @@ func unexpected(a application) []string {
 		{"delegated scope", a.API != nil && len(a.API.OAuth2PermissionScopes) > 0},
 		{"pre-authorized app", a.API != nil && len(a.API.PreAuthorizedApplications) > 0},
 		{"API permission", len(a.RequiredResourceAccess) > 0},
-		{"app role", len(a.AppRoles) > 0},
 	} {
 		if check.bad {
 			found = append(found, check.name)
@@ -440,8 +476,13 @@ func unexpected(a application) []string {
 	return found
 }
 
-// ownerOf reads the owner tag. Two owner tags count as none, since neither can be trusted.
-func ownerOf(tags []string) string {
+// ownerOf reads the owner tag of something the controller created. Two owner tags count as none.
+// Any tenant member can copy a tag, then hand over the app with access already on it.
+// Only Entra can write who created it.
+func (c *Client) ownerOf(createdBy string, tags []string) string {
+	if c.ClientID == "" || !strings.EqualFold(createdBy, c.ClientID) {
+		return ""
+	}
 	owners := slices.DeleteFunc(slices.Clone(tags), func(t string) bool { return !strings.HasPrefix(t, ownerTagPrefix) })
 	if len(owners) != 1 {
 		return ""

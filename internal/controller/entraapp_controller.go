@@ -14,6 +14,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
@@ -31,8 +32,14 @@ const (
 	// Inside this window the controller waits instead of believing it.
 	settlePeriod = 5 * time.Minute
 
+	// readyCondition is the one condition each kind reports.
+	readyCondition = "Ready"
+
 	// settleRetry is how often it looks again inside that window.
 	settleRetry = 3 * time.Second
+
+	// workers is how many objects are handled at once, so one slow app does not hold up the rest.
+	workers = 5
 )
 
 // Graph is the part of Microsoft Graph the reconciler uses. Tests swap in a fake.
@@ -42,7 +49,7 @@ type Graph interface {
 	Create(ctx context.Context, want graph.App) (*graph.App, error)
 	Update(ctx context.Context, objectID string, want graph.App) error
 	EnableSignIn(ctx context.Context, got *graph.App, want graph.App) error
-	Delete(ctx context.Context, objectID string) error
+	Delete(ctx context.Context, got *graph.App) error
 }
 
 // EntraAppReconciler makes an Entra app registration match each EntraApp.
@@ -60,6 +67,8 @@ type EntraAppReconciler struct {
 	// Issuer and TrustDomain make up the pod identity each app trusts.
 	Issuer      string
 	TrustDomain string
+	// SetupWait is how long a create keeps trying to finish pod sign-in before it steps back and requeues.
+	SetupWait time.Duration
 }
 
 // +kubebuilder:rbac:groups=entra.local.lab,resources=entraapps,verbs=get;list;watch;update;patch
@@ -122,8 +131,8 @@ func (r *EntraAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		r.event(&app, corev1.EventTypeWarning, "Repaired", "Update", "Put changed Entra settings back")
 	}
 	if !got.SignInReady(want) {
-		// A missing credential soon after a create is only the setup finishing. A different one is never that.
-		changed := got.Credential != nil && *got.Credential != *want.Credential
+		// A missing credential soon after a create is only the setup finishing. A changed setting is never that.
+		changed := got.Credential != nil && *got.Credential != *want.Credential || got.PrincipalID != "" && !got.GrantRequired
 		if err := r.Graph.EnableSignIn(ctx, got, want); err != nil {
 			return r.failed(ctx, &app, err)
 		}
@@ -132,6 +141,11 @@ func (r *EntraAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			r.event(&app, corev1.EventTypeWarning, "Repaired", "Update", "Put the app's pod sign-in back")
 		}
 	}
+	added, err := r.addedRoles(ctx, &app, got)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	got.Unexpected = append(got.Unexpected, added...)
 	// The controller reports added access rather than removing it, so there is evidence to look at.
 	if len(got.Unexpected) > 0 {
 		msg := "Someone added access to this app in Entra: " + strings.Join(got.Unexpected, ", ")
@@ -143,6 +157,28 @@ func (r *EntraAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{RequeueAfter: resyncPeriod}, r.setReady(ctx, &app, metav1.ConditionFalse, "UnexpectedAccess", msg)
 	}
 	return r.ready(ctx, &app)
+}
+
+// addedRoles names the roles that no EntraAppRole asks for.
+// A disabled one doesn't count, because that is how a role looks while it is being removed.
+func (r *EntraAppReconciler) addedRoles(ctx context.Context, app *entrav1alpha1.EntraApp, got *graph.App) ([]string, error) {
+	var roles entrav1alpha1.EntraAppRoleList
+	if err := r.List(ctx, &roles, client.InNamespace(app.Namespace)); err != nil {
+		return nil, err
+	}
+	known := map[string]bool{}
+	for _, role := range roles.Items {
+		if role.Spec.AppName == app.Name {
+			known[roleID(&role)] = true
+		}
+	}
+	var added []string
+	for _, role := range got.Roles {
+		if role.Enabled && !known[role.ID] {
+			added = append(added, fmt.Sprintf("app role %q", role.Value))
+		}
+	}
+	return added, nil
 }
 
 // create records that a create is starting, then makes the app.
@@ -166,12 +202,29 @@ func (r *EntraAppReconciler) create(ctx context.Context, app *entrav1alpha1.Entr
 	}
 	setIDs(app, created)
 	r.event(app, corev1.EventTypeNormal, "Created", "Create", "Created the Entra app")
-	err = r.Graph.EnableSignIn(ctx, created, want)
+	err = r.enableSoon(ctx, created, want)
 	setIDs(app, created)
 	if err != nil {
 		return r.failed(ctx, app, err)
 	}
 	return r.ready(ctx, app)
+}
+
+// enableSoon sets up sign-in on an app made a moment ago, trying once a second while Entra catches up.
+// It holds the IDs from the create, so it skips the reads that Entra answers wrongly at this point.
+func (r *EntraAppReconciler) enableSoon(ctx context.Context, created *graph.App, want graph.App) error {
+	for start := time.Now(); ; {
+		err := r.Graph.EnableSignIn(ctx, created, want)
+		var refused *graph.Error
+		if !errors.As(err, &refused) || !refused.MaybeTooSoon() || time.Since(start) >= r.SetupWait {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 // finalize deletes the Entra app, then lets Kubernetes remove the object.
@@ -184,8 +237,9 @@ func (r *EntraAppReconciler) finalize(ctx context.Context, app *entrav1alpha1.En
 	if err != nil {
 		return r.failed(ctx, app, err)
 	}
-	if got == nil && settling(app) {
-		msg := "Waiting for Entra to show the app, so it can be deleted"
+	hidden := got == nil || got.PrincipalID == "" && app.Status.PrincipalID != ""
+	if hidden && settling(app) {
+		msg := "Waiting for Entra to show the whole app, so it can be deleted"
 		return ctrl.Result{RequeueAfter: settleRetry}, r.setReady(ctx, app, metav1.ConditionFalse, "Settling", msg)
 	}
 	if got != nil && got.Owner == want.Owner && !got.SoleOwner {
@@ -199,7 +253,12 @@ func (r *EntraAppReconciler) finalize(ctx context.Context, app *entrav1alpha1.En
 		r.event(app, corev1.EventTypeWarning, "NotDeleted", "Delete", msg)
 	}
 	if got != nil && owned(got, want) {
-		if err := r.Graph.Delete(ctx, got.ObjectID); err != nil {
+		if err := r.Graph.Delete(ctx, got); err != nil {
+			// With the service principal gone, the next try must not wait for it.
+			// The ID is never put back, because Entra can still show a deleted one for a while.
+			if got.PrincipalID == "" {
+				app.Status.PrincipalID = ""
+			}
 			return r.failed(ctx, app, err)
 		}
 		r.event(app, corev1.EventTypeNormal, "Deleted", "Delete", "Deleted the Entra app")
@@ -244,22 +303,33 @@ func owned(got *graph.App, want graph.App) bool {
 
 // settling reports whether a create started too recently to believe "not found".
 func settling(app *entrav1alpha1.EntraApp) bool {
-	started := app.Status.CreateStartedAt
-	return started != nil && time.Since(started.Time) < settlePeriod
+	return recent(app.Status.CreateStartedAt)
+}
+
+// recent reports whether t is within settlePeriod of now. Status can be edited, so a far future time doesn't count.
+func recent(t *metav1.Time) bool {
+	return t != nil && time.Since(t.Time).Abs() < settlePeriod
 }
 
 // desired names the app the way every caller already derives it, as platform-<namespace>-<name>.
 // Two objects can reach the same name, such as a/b-c and a-b/c. The second gets Conflict, never the first one's app.
 func (r *EntraAppReconciler) desired(app *entrav1alpha1.EntraApp) graph.App {
-	name := "platform-" + app.Namespace + "-" + app.Name
 	return graph.App{
-		DisplayName:   name,
-		IdentifierURI: "api://" + r.TenantID + "/" + name,
-		Owner:         r.Cluster + "/" + app.Namespace + "/" + app.Name,
+		DisplayName:   displayName(app.Namespace, app.Name),
+		IdentifierURI: identifierURI(r.TenantID, app.Namespace, app.Name),
+		Owner:         owner(r.Cluster, app.Namespace, app.Name),
 		// Only a pod in this namespace, running as the service account with this name, can sign in.
 		Credential: graph.PodCredential(r.Issuer, "spiffe://"+r.TrustDomain+"/ns/"+app.Namespace+"/sa/"+app.Name),
 	}
 }
+
+func displayName(namespace, name string) string { return "platform-" + namespace + "-" + name }
+
+func identifierURI(tenantID, namespace, name string) string {
+	return "api://" + tenantID + "/" + displayName(namespace, name)
+}
+
+func owner(cluster, namespace, name string) string { return cluster + "/" + namespace + "/" + name }
 
 func setIDs(app *entrav1alpha1.EntraApp, from *graph.App) {
 	app.Status.ObjectID, app.Status.ClientID, app.Status.PrincipalID = from.ObjectID, from.ClientID, from.PrincipalID
@@ -289,7 +359,7 @@ func (r *EntraAppReconciler) failed(ctx context.Context, app *entrav1alpha1.Entr
 // setReady writes status. The API server drops a write that changes nothing.
 func (r *EntraAppReconciler) setReady(ctx context.Context, app *entrav1alpha1.EntraApp, status metav1.ConditionStatus, reason, message string) error {
 	meta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{
-		Type:               "Ready",
+		Type:               readyCondition,
 		Status:             status,
 		Reason:             reason,
 		Message:            message,
@@ -309,6 +379,7 @@ func (r *EntraAppReconciler) event(app *entrav1alpha1.EntraApp, eventType, reaso
 func (r *EntraAppReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&entrav1alpha1.EntraApp{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		WithOptions(controller.Options{MaxConcurrentReconciles: workers}).
 		Named("entraapp").
 		Complete(r)
 }

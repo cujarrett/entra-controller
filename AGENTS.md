@@ -15,7 +15,7 @@
 
 ## Security
 
-- **Check the owner tag and the sole owner before every write or delete.** Only `owned` in the reconciler decides this. Never trust an object ID from `status` on its own.
+- **Check the creator, the owner tag and the sole owner before every write or delete.** Only `owned` in the reconciler decides this. Never trust an object ID from `status` on its own.
 - **Never log or return a token, an SVID or a raw Entra response.** Status is readable by app teams.
 - **Never ask for a wider Graph permission than `Application.ReadWrite.OwnedBy`.** Stop and raise it instead.
 - **Never delete an app permanently.** A normal delete can be restored for 30 days.

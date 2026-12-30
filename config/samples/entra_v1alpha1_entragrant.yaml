@@ -1,0 +1,11 @@
+apiVersion: entra.local.lab/v1alpha1
+kind: EntraGrant
+metadata:
+  name: orders-reads-demo-api
+  namespace: guest-demo
+spec:
+  caller:
+    namespace: guest-orders
+    name: orders-api
+  role:
+    name: read

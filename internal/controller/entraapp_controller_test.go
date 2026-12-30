@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -23,6 +24,7 @@ import (
 const (
 	testTenant  = "11111111-1111-1111-1111-111111111111"
 	victimID    = "99999999-9999-9999-9999-999999999999"
+	apiName     = "api"
 	principalID = "00000000-0000-0000-0002-000000000001"
 )
 
@@ -33,12 +35,16 @@ type fakeGraph struct {
 	err    error
 	// deleteErr is what only Delete returns.
 	deleteErr error
+	// halfDelete makes a failed Delete still take the service principal.
+	halfDelete bool
 	// createErr is what only Create returns.
 	createErr error
 	// signInErr is what only EnableSignIn returns.
 	signInErr error
-	calls     int
-	creates   int
+	// signInRefusals is how many more times EnableSignIn says it is too soon.
+	signInRefusals int
+	calls          int
+	creates        int
 }
 
 func (f *fakeGraph) Get(_ context.Context, id string) (*graph.App, error) {
@@ -89,20 +95,28 @@ func (f *fakeGraph) Update(_ context.Context, id string, want graph.App) error {
 
 func (f *fakeGraph) EnableSignIn(_ context.Context, got *graph.App, want graph.App) error {
 	f.calls++
+	if f.signInRefusals > 0 {
+		f.signInRefusals--
+		return &graph.Error{Status: 404}
+	}
 	if f.signInErr != nil {
 		return f.signInErr
 	}
-	got.PrincipalID, got.Credential = principalID, want.Credential
+	got.PrincipalID, got.Credential, got.GrantRequired = principalID, want.Credential, true
 	f.apps[got.ObjectID] = *got
 	return f.err
 }
 
-func (f *fakeGraph) Delete(_ context.Context, id string) error {
+func (f *fakeGraph) Delete(_ context.Context, got *graph.App) error {
 	f.calls++
 	if f.deleteErr != nil {
+		if f.halfDelete {
+			got.PrincipalID = ""
+			f.apps[got.ObjectID] = *got
+		}
 		return f.deleteErr
 	}
-	delete(f.apps, id)
+	delete(f.apps, got.ObjectID)
 	return f.err
 }
 
@@ -119,13 +133,13 @@ var _ = Describe("EntraApp controller", func() {
 		Expect(k8sClient.Create(ctx, &corev1.Namespace{Name: namespace})).To(Succeed())
 		fake = &fakeGraph{apps: map[string]graph.App{}}
 		r = &EntraAppReconciler{
-			Client: k8sClient, Graph: fake, Cluster: "test", TenantID: testTenant, NamespacePrefix: "guest-",
+			Client: k8sClient, Graph: fake, Cluster: testCluster, TenantID: testTenant, NamespacePrefix: guestPrefix,
 			Issuer: "https://issuer.test", TrustDomain: "test.local",
 		}
 	})
 
 	create := func(ns string) client.ObjectKey {
-		obj := &entrav1alpha1.EntraApp{Name: "api", Namespace: ns}
+		obj := &entrav1alpha1.EntraApp{Name: apiName, Namespace: ns}
 		Expect(k8sClient.Create(ctx, obj)).To(Succeed())
 		return client.ObjectKeyFromObject(obj)
 	}
@@ -138,7 +152,7 @@ var _ = Describe("EntraApp controller", func() {
 		return &app
 	}
 	reason := func(key client.ObjectKey) string {
-		return meta.FindStatusCondition(get(key).Status.Conditions, "Ready").Reason
+		return meta.FindStatusCondition(get(key).Status.Conditions, readyCondition).Reason
 	}
 	gone := func(key client.ObjectKey) bool {
 		return apierrors.IsNotFound(k8sClient.Get(ctx, key, &entrav1alpha1.EntraApp{}))
@@ -251,6 +265,61 @@ var _ = Describe("EntraApp controller", func() {
 		Expect(reason(client.ObjectKeyFromObject(second))).To(Equal("Conflict"))
 	})
 
+	It("waits to delete a new app until Entra shows its service principal", func() {
+		key := create(namespace)
+		_, err := reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		id := get(key).Status.ObjectID
+		whole := fake.apps[id]
+		partial := whole
+		partial.PrincipalID = ""
+		fake.apps[id] = partial
+		Expect(k8sClient.Delete(ctx, get(key))).To(Succeed())
+		_, err = reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reason(key)).To(Equal("Settling"))
+		Expect(fake.apps).To(HaveLen(1))
+
+		fake.apps[id] = whole
+		_, err = reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fake.apps).To(BeEmpty())
+		Expect(gone(key)).To(BeTrue())
+	})
+
+	It("finishes a delete that only took the service principal", func() {
+		key := create(namespace)
+		_, err := reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		fake.deleteErr, fake.halfDelete = &graph.Error{Status: 404}, true
+		Expect(k8sClient.Delete(ctx, get(key))).To(Succeed())
+		_, err = reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fake.apps).To(HaveLen(1))
+
+		// Entra shows the deleted service principal once more, then hides it.
+		for id, half := range fake.apps {
+			stale := half
+			stale.PrincipalID = principalID
+			fake.apps[id], fake.halfDelete = stale, false
+			_, err = reconcile(key)
+			Expect(err).NotTo(HaveOccurred())
+			fake.apps[id] = half
+		}
+		fake.deleteErr = nil
+		_, err = reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fake.apps).To(BeEmpty())
+		Expect(gone(key)).To(BeTrue())
+	})
+
+	It("does not count a far future time as recent", func() {
+		now, future := metav1.Now(), metav1.NewTime(time.Now().Add(24*time.Hour))
+		Expect(recent(&now)).To(BeTrue())
+		Expect(recent(&future)).To(BeFalse())
+		Expect(recent(nil)).To(BeFalse())
+	})
+
 	It("does not delete an app that an edited status points at", func() {
 		victim := graph.App{ObjectID: victimID, Owner: "test/guest-other/api", SoleOwner: true, IdentifierURI: "api://other"}
 		fake.apps[victimID] = victim
@@ -357,6 +426,15 @@ var _ = Describe("EntraApp controller", func() {
 		Expect(fake.creates).To(Equal(1))
 	})
 
+	It("finishes sign-in in one pass when Entra catches up within the wait", func() {
+		r.SetupWait = 10 * time.Second
+		fake.signInRefusals = 1
+		key := create(namespace)
+		_, err := reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reason(key)).To(Equal("Synced"))
+	})
+
 	It("puts back a credential that someone pointed at another pod", func() {
 		key := create(namespace)
 		_, err := reconcile(key)
@@ -372,6 +450,52 @@ var _ = Describe("EntraApp controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(fake.apps[id].Credential).To(Equal(want))
 		Expect(recorder.Events).To(Receive(ContainSubstring("Repaired")))
+	})
+
+	It("closes an app that someone opened to callers with no grant", func() {
+		key := create(namespace)
+		_, err := reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		id := get(key).Status.ObjectID
+		app := fake.apps[id]
+		app.GrantRequired = false
+		fake.apps[id] = app
+		recorder := events.NewFakeRecorder(5)
+		r.Recorder = recorder
+		_, err = reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fake.apps[id].GrantRequired).To(BeTrue())
+		Expect(recorder.Events).To(Receive(ContainSubstring("Repaired")))
+	})
+
+	// The controller has no cap of its own, so these quota names must keep working.
+	It("lets a plain ResourceQuota cap each kind in a namespace", func() {
+		quota := &corev1.ResourceQuota{Name: "entra", Namespace: namespace, Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+			"count/entraapps.entra.local.lab":     resource.MustParse("1"),
+			"count/entraapproles.entra.local.lab": resource.MustParse("1"),
+			"count/entragrants.entra.local.lab":   resource.MustParse("1"),
+		}}}
+		Expect(k8sClient.Create(ctx, quota)).To(Succeed())
+		// The test API server has no quota controller, so the test fills in the count.
+		quota.Status.Hard, quota.Status.Used = quota.Spec.Hard, corev1.ResourceList{}
+		for name := range quota.Spec.Hard {
+			quota.Status.Used[name] = resource.MustParse("0")
+		}
+		Expect(k8sClient.Status().Update(ctx, quota)).To(Succeed())
+		for _, object := range []func(name string) client.Object{
+			func(name string) client.Object { return &entrav1alpha1.EntraApp{Name: name, Namespace: namespace} },
+			func(name string) client.Object {
+				return appRole(namespace, name, entrav1alpha1.EntraAppRoleSpec{AppName: apiName, Name: dataRead})
+			},
+			func(name string) client.Object {
+				return &entrav1alpha1.EntraGrant{Name: name, Namespace: namespace, Spec: grantSpec(ordersName)}
+			},
+		} {
+			// The API server can take a moment to notice the new count.
+			Eventually(func() error { return k8sClient.Create(ctx, object("extra"), client.DryRunAll) }).Should(Succeed())
+			Expect(k8sClient.Create(ctx, object("first"))).To(Succeed())
+			Expect(k8sClient.Create(ctx, object("second"))).To(MatchError(ContainSubstring("exceeded quota")))
+		}
 	})
 
 	It("turns not ready when someone adds access", func() {
@@ -395,6 +519,29 @@ var _ = Describe("EntraApp controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(reason(key)).To(Equal("UnexpectedAccess"))
 		Expect(recorder.Events).To(Receive(ContainSubstring("client secret")))
+	})
+
+	It("reports a role that no EntraAppRole asks for", func() {
+		key := create(namespace)
+		_, err := reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		mine := appRole(namespace, "read", entrav1alpha1.EntraAppRoleSpec{AppName: apiName, Name: dataRead})
+		Expect(k8sClient.Create(ctx, mine)).To(Succeed())
+		id := get(key).Status.ObjectID
+		app := fake.apps[id]
+		removing := graph.NewRole(victimID, "Data.Old")
+		removing.Enabled = false
+		app.Roles = []graph.Role{graph.NewRole(roleID(mine), dataRead), removing}
+		fake.apps[id] = app
+		_, err = reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reason(key)).To(Equal("Synced"))
+
+		app.Roles = append(app.Roles, graph.NewRole(victimID, "Data.Admin"))
+		fake.apps[id] = app
+		_, err = reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reason(key)).To(Equal("UnexpectedAccess"))
 	})
 
 	It("keeps error details out of status, and retries a refused create at once", func() {

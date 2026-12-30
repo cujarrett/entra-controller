@@ -1,0 +1,8 @@
+apiVersion: entra.local.lab/v1alpha1
+kind: EntraAppRole
+metadata:
+  name: read
+  namespace: guest-demo
+spec:
+  appName: demo-api
+  name: Data.Read
