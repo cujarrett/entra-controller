@@ -10,7 +10,7 @@ metadata:
   namespace: guest-demo
 ```
 
-The controller makes one Entra app registration for each `EntraApp`. The app takes its name and URI from the object's namespace and name. One pod identity can sign in as it: the service account with the same name, in the same namespace. `Ready` turns `True` once Entra matches. Sign-in can take a little longer.
+The controller makes one Entra app registration for each `EntraApp`. Its name in Entra is `platform-<namespace>/<name>`, and its URI is `api://<tenant>/platform-<namespace>/<name>`. One pod identity can sign in as it: the service account with the same name, in the same namespace. `Ready` turns `True` once Entra matches. Sign-in can take a little longer.
 
 ```yaml
 apiVersion: entra.local.lab/v1alpha1

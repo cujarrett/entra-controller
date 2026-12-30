@@ -38,7 +38,7 @@ func (g Grant) check() error {
 }
 
 // PrincipalBelongs reports whether this service principal is the one the controller made for app.
-// Both the owner tag and the URI must match, because two objects can work out the same URI.
+// Both the owner tag and the URI must match, so an app that someone renamed gets no role.
 // The controller must have created it and be its only owner, because any tenant member can copy a tag.
 // It is false when Entra does not show the principal.
 func (c *Client) PrincipalBelongs(ctx context.Context, principalID string, app App) (bool, error) {

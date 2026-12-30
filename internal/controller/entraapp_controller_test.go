@@ -179,7 +179,8 @@ var _ = Describe("EntraApp controller", func() {
 		Expect(reason(key)).To(Equal("Synced"))
 
 		app := fake.apps[get(key).Status.ObjectID]
-		Expect(app.DisplayName).To(Equal("platform-" + namespace + "-api"))
+		Expect(app.DisplayName).To(Equal("platform-" + namespace + "/api"))
+		Expect(app.IdentifierURI).To(Equal("api://" + testTenant + "/platform-" + namespace + "/api"))
 		Expect(app.Owner).To(Equal("test/" + namespace + "/api"))
 		Expect(app.Credential).To(Equal(graph.PodCredential("https://issuer.test", "spiffe://test.local/ns/"+namespace+"/sa/api")))
 		Expect(get(key).Status.PrincipalID).To(Equal(principalID))
@@ -211,7 +212,7 @@ var _ = Describe("EntraApp controller", func() {
 	DescribeTable("leaves an app it does not own alone, even on delete", func(owner string) {
 		victim := graph.App{
 			ObjectID: victimID, Owner: owner, SoleOwner: true,
-			IdentifierURI: "api://" + testTenant + "/platform-" + namespace + "-api",
+			IdentifierURI: "api://" + testTenant + "/platform-" + namespace + "/api",
 		}
 		fake.apps[victimID] = victim
 		key := create(namespace)
@@ -233,8 +234,8 @@ var _ = Describe("EntraApp controller", func() {
 	It("neither adopts nor deletes an app with a copied tag", func() {
 		forged := graph.App{
 			ObjectID: victimID, ClientID: victimID, Owner: "test/" + namespace + "/api",
-			DisplayName:   "platform-" + namespace + "-api",
-			IdentifierURI: "api://" + testTenant + "/platform-" + namespace + "-api",
+			DisplayName:   "platform-" + namespace + "/api",
+			IdentifierURI: "api://" + testTenant + "/platform-" + namespace + "/api",
 		}
 		fake.apps[victimID] = forged
 		key := create(namespace)
@@ -251,7 +252,7 @@ var _ = Describe("EntraApp controller", func() {
 		Expect(fake.apps[victimID]).To(Equal(forged))
 	})
 
-	It("gives a second object with the same Entra name a conflict, not the first one's app", func() {
+	It("never gives two objects one Entra name", func() {
 		other := namespace + "-b"
 		Expect(k8sClient.Create(ctx, &corev1.Namespace{Name: other})).To(Succeed())
 		first := &entrav1alpha1.EntraApp{Name: "b-c", Namespace: namespace}
@@ -261,8 +262,10 @@ var _ = Describe("EntraApp controller", func() {
 			_, err := reconcile(client.ObjectKeyFromObject(obj))
 			Expect(err).NotTo(HaveOccurred())
 		}
+		// Joined with a dash, both names would read the same.
 		Expect(reason(client.ObjectKeyFromObject(first))).To(Equal("Synced"))
-		Expect(reason(client.ObjectKeyFromObject(second))).To(Equal("Conflict"))
+		Expect(reason(client.ObjectKeyFromObject(second))).To(Equal("Synced"))
+		Expect(fake.apps).To(HaveLen(2))
 	})
 
 	It("waits to delete a new app until Entra shows its service principal", func() {

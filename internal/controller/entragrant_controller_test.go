@@ -273,7 +273,7 @@ var _ = Describe("EntraGrant controller", func() {
 
 	It("grants nothing to a service principal that is not this app's", func() {
 		other := "00000000-0000-0000-0002-000000000099"
-		// Same URI, as two colliding names give, but another object owns it.
+		// The URI is right, but another object owns the app.
 		fake.apps[other] = graph.App{
 			IdentifierURI: identifierURI(testTenant, namespace, apiName), Owner: owner(testCluster, "guest-other", apiName),
 		}

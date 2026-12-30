@@ -311,8 +311,7 @@ func recent(t *metav1.Time) bool {
 	return t != nil && time.Since(t.Time).Abs() < settlePeriod
 }
 
-// desired names the app the way every caller already derives it, as platform-<namespace>-<name>.
-// Two objects can reach the same name, such as a/b-c and a-b/c. The second gets Conflict, never the first one's app.
+// desired names the app platform-<namespace>/<name>. Neither part can hold a slash, so no two objects share a name.
 func (r *EntraAppReconciler) desired(app *entrav1alpha1.EntraApp) graph.App {
 	return graph.App{
 		DisplayName:   displayName(app.Namespace, app.Name),
@@ -323,7 +322,7 @@ func (r *EntraAppReconciler) desired(app *entrav1alpha1.EntraApp) graph.App {
 	}
 }
 
-func displayName(namespace, name string) string { return "platform-" + namespace + "-" + name }
+func displayName(namespace, name string) string { return "platform-" + namespace + "/" + name }
 
 func identifierURI(tenantID, namespace, name string) string {
 	return "api://" + tenantID + "/" + displayName(namespace, name)
