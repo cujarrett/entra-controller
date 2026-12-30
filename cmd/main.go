@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"crypto/tls"
 	"flag"
 	"os"
@@ -104,14 +103,6 @@ func main() {
 	}
 
 	token := &graph.Token{TenantID: tenantID, ClientID: clientID, FetchSVID: graph.SPIRESVID(spiffeSocket)}
-	// One fetch at startup proves the SVID to Entra trade works. Failure is logged, not fatal,
-	// because each Graph call fetches again and the SPIRE agent can start after this pod.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	if _, err := token.Get(ctx); err != nil {
-		setupLog.Error(err, "Could not fetch an Entra token yet")
-	}
-	cancel()
-
 	graphClient := &graph.Client{Token: token.Get, PrincipalID: principalID, ClientID: clientID}
 	recorder := mgr.GetEventRecorder("entra-controller")
 	if err := (&controller.EntraAppReconciler{

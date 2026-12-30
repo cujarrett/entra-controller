@@ -342,9 +342,10 @@ func (r *EntraAppReconciler) ready(ctx context.Context, app *entrav1alpha1.Entra
 // The full error goes to the log. Status gets a fixed message, because app teams can read it.
 func (r *EntraAppReconciler) failed(ctx context.Context, app *entrav1alpha1.EntraApp, err error) (ctrl.Result, error) {
 	var refused *graph.Error
-	if settling(app) && errors.As(err, &refused) && refused.MaybeTooSoon() {
-		ctrl.LoggerFrom(ctx).Info("Entra has not finished creating the app", "answer", err.Error())
-		msg := "Waiting for Entra to finish creating the app"
+	// Entra's servers catch up at different times, after a delete as well as a create.
+	if (settling(app) || recent(app.DeletionTimestamp)) && errors.As(err, &refused) && refused.MaybeTooSoon() {
+		ctrl.LoggerFrom(ctx).Info("Entra has not caught up with the app", "answer", err.Error())
+		msg := "Waiting for Entra to catch up"
 		return ctrl.Result{RequeueAfter: settleRetry}, r.setReady(ctx, app, metav1.ConditionFalse, "Settling", msg)
 	}
 	statusErr := r.setReady(ctx, app, metav1.ConditionFalse, "EntraError", "Entra refused or did not answer. The controller log has details")

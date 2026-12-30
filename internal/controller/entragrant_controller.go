@@ -392,7 +392,7 @@ func settlingGrant(grant *entrav1alpha1.EntraGrant) bool {
 }
 
 // failed reports an error and picks when to try again. The full error goes to the log.
-// A new grant is retried quickly, since Entra can refuse until the app and the role have settled.
+// A new or deleted grant is retried quickly, since Entra can refuse until the app and the role have settled.
 func (r *EntraGrantReconciler) failed(ctx context.Context, grant *entrav1alpha1.EntraGrant, err error) (ctrl.Result, error) {
 	var refused *graph.Error
 	isRefused := errors.As(err, &refused)
@@ -401,9 +401,9 @@ func (r *EntraGrantReconciler) failed(ctx context.Context, grant *entrav1alpha1.
 		return ctrl.Result{RequeueAfter: refused.RetryAfter}, r.setReady(ctx, grant, metav1.ConditionFalse, "EntraError", msg)
 	}
 	// GrantStartedAt moves with every try, so only the object's age can end the quick retries.
-	if recent(&grant.CreationTimestamp) && (!isRefused || refused.Status < 500) {
+	if (recent(&grant.CreationTimestamp) || recent(grant.DeletionTimestamp)) && (!isRefused || refused.Status < 500) {
 		ctrl.LoggerFrom(ctx).Info("Entra is not ready for the grant", "answer", err.Error())
-		msg := "Waiting for Entra to accept the grant"
+		msg := "Waiting for Entra to accept the change"
 		return ctrl.Result{RequeueAfter: grantRetry}, r.setReady(ctx, grant, metav1.ConditionFalse, "Settling", msg)
 	}
 	msg := "Entra refused or did not answer. The controller log has details"

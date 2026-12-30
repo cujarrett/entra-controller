@@ -303,6 +303,20 @@ var _ = Describe("EntraGrant controller", func() {
 		Expect(result.RequeueAfter).To(Equal(time.Minute))
 	})
 
+	It("retries quietly while Entra catches up with a delete", func() {
+		g := get(create(namespace))
+		old := metav1.NewTime(time.Now().Add(-2 * settlePeriod))
+		now := metav1.Now()
+		g.CreationTimestamp, g.DeletionTimestamp = old, &now
+		result, err := r.failed(ctx, g, &graph.Error{Status: 404})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(grantRetry))
+
+		g.CreationTimestamp, g.DeletionTimestamp = old, &old
+		_, err = r.failed(ctx, g, &graph.Error{Status: 404})
+		Expect(err).To(HaveOccurred())
+	})
+
 	It("keeps the object while Entra hides a new grant that the app would keep", func() {
 		makeApp(principalID)
 		key := create(namespace)

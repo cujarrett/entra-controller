@@ -377,8 +377,14 @@ var _ = Describe("EntraApp controller", func() {
 		Expect(result.RequeueAfter).To(Equal(settleRetry))
 		Expect(gone(key)).To(BeFalse())
 
+		// An app made long ago gets the same quiet retries, until its delete is old too.
 		settle(key)
-		_, err = reconcile(key)
+		result, err = reconcile(key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(settleRetry))
+		app := get(key)
+		app.DeletionTimestamp = &metav1.Time{Time: time.Now().Add(-2 * settlePeriod)}
+		_, err = r.finalize(ctx, app)
 		Expect(err).To(HaveOccurred())
 		Expect(gone(key)).To(BeFalse())
 	})
