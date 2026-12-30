@@ -24,6 +24,8 @@
 
 `make` is the entrypoint. The project is generated around kubebuilder's Makefile, and its GitHub workflows call it.
 
+**Follow the shared [Go standard](https://github.com/cujarrett/homelab/blob/main/docs/go.md) when writing Go.** `make lint` runs the rules a machine can check.
+
 Fast loop without envtest binaries: `go test -race -skip TestControllers ./...`.
 
 ## Writing

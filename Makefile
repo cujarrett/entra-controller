@@ -52,12 +52,22 @@ vet: ## Run go vet against code.
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test ./... -coverprofile cover.out
 
+# The Go rules every homelab repo shares. Each lint downloads them, so CI and laptops run the same ones.
+GO_RULES_URL ?= https://raw.githubusercontent.com/cujarrett/homelab/main/.github/golangci.yml
+GO_RULES = $(LOCALBIN)/golangci-shared.yml
+
+.PHONY: go-rules
+go-rules: $(LOCALBIN)
+	@curl -fsSL "$(GO_RULES_URL)" -o "$(GO_RULES)"
+
 .PHONY: lint
-lint: golangci-lint ## Run golangci-lint linter
+lint: golangci-lint go-rules ## Run the shared Go rules, then this repo's own
+	"$(GOLANGCI_LINT)" run -c "$(GO_RULES)"
 	"$(GOLANGCI_LINT)" run
 
 .PHONY: lint-fix
-lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
+lint-fix: golangci-lint go-rules ## Run golangci-lint linter and perform fixes
+	"$(GOLANGCI_LINT)" run --fix -c "$(GO_RULES)"
 	"$(GOLANGCI_LINT)" run --fix
 
 .PHONY: lint-config
