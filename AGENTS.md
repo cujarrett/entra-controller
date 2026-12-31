@@ -50,6 +50,7 @@ Grug-brained: say no to complexity, no abstraction until a pattern repeats three
 | `api/v1alpha1/*_types.go` | CRD schemas and `+kubebuilder` markers |
 | `internal/controller/` | Reconcile logic |
 | `cmd/main.go` | Manager setup that registers each controller |
+| `config/kustomization.yaml` | Everything an install applies. List new CRDs here |
 | `config/samples/` | Example resources |
 
 ## Generated files

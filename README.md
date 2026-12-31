@@ -70,6 +70,67 @@ An `EntraAppRole` is one role that an app offers. An `EntraGrant` gives that rol
 - **Conflict:** leaves alone an app that another object owns, or one made by hand.
 - **Delete:** removes the app and its service principal with the object, but only if that object owns it. Entra keeps both for 30 days.
 
+## Install
+
+You need [SPIRE](https://spiffe.io/docs/latest/spire-about/) with a public OIDC endpoint, its [CSI driver](https://github.com/spiffe/spiffe-csi), and an Entra admin.
+
+1. Make the controller's own Entra app, and let it manage the apps it creates:
+
+   ```bash
+   # Microsoft's public IDs, the same in every tenant. Copy them as they are.
+   MICROSOFT_GRAPH=00000003-0000-0000-c000-000000000000
+   APPLICATION_READWRITE_OWNEDBY=18a4783c-866b-4cc7-a460-3d5e5662c884
+
+   az ad app create --display-name entra-controller --sign-in-audience AzureADMyOrg
+   az ad sp create --id <client ID>
+   az ad app permission add --id <client ID> \
+     --api $MICROSOFT_GRAPH \
+     --api-permissions $APPLICATION_READWRITE_OWNEDBY=Role
+   az ad app permission admin-consent --id <client ID>
+   ```
+
+2. Trust the controller's pod, so it needs no secret:
+
+   ```bash
+   az ad app federated-credential create --id <client ID> --parameters '{
+     "name": "workload-identity",
+     "issuer": "https://<your SPIRE OIDC endpoint>",
+     "subject": "spiffe://<trust domain>/ns/entra-controller/sa/entra-controller",
+     "audiences": ["api://AzureADTokenExchange"]
+   }'
+   ```
+
+3. Save this as `kustomization.yaml`, with your own values. Pin `ref` to a commit to choose when you upgrade.
+
+   ```yaml
+   resources:
+     - https://github.com/cujarrett/entra-controller//config?ref=main
+   patches:
+     - patch: |
+         apiVersion: apps/v1
+         kind: Deployment
+         metadata:
+           name: entra-controller
+           namespace: entra-controller
+         spec:
+           template:
+             spec:
+               containers:
+                 - name: manager
+                   args:
+                     - --leader-elect
+                     - --cluster-name=<any name>
+                     - --entra-tenant-id=<tenant ID>
+                     - --entra-client-id=<client ID>
+                     - --entra-principal-id=<service principal object ID>
+                     - --oidc-issuer=https://<your SPIRE OIDC endpoint>
+                     - --spiffe-trust-domain=<trust domain>
+   ```
+
+4. Run `kubectl apply -k .` in that folder.
+
+The image is built for `linux/amd64`. Deleting a CRD deletes every app, role or grant of that kind, in Entra too.
+
 ## Shared roles
 
 Some apps serve every team, and no `EntraApp` stands for them. The operator can let teams add roles to one with `--shared-role`:

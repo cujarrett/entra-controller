@@ -1,0 +1,7 @@
+resources:
+  - crd/bases/entra.local.lab_entraapps.yaml
+  - crd/bases/entra.local.lab_entraapproles.yaml
+  - crd/bases/entra.local.lab_entragrants.yaml
+  - rbac/role.yaml
+  - rbac/bindings.yaml
+  - manager/manager.yaml
