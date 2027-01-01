@@ -37,4 +37,5 @@ The wait between retries also doubled after each failure, which spread the recov
 - [x] The Graph client pings a connection that has been quiet for 10 seconds, and closes it when no
       answer comes within 15. In a local test with a dead connection, the old client still failed
       after 60 seconds. The new one recovered after 25.
-- [ ] Decide whether to cap the wait between retries. It can grow to about 16 minutes in a long outage.
+- [x] The wait between retries keeps its default. It starts tiny and doubles, so the last wait is
+      about as long as the outage at most. Apps that are already set up keep working meanwhile.
