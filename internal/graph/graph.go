@@ -41,8 +41,17 @@ const (
 
 // httpClient never follows a redirect, so a token only ever goes to the host it was meant for.
 var httpClient = &http.Client{
+	Transport:     newTransport(),
 	Timeout:       30 * time.Second,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// newTransport checks a quiet connection with a ping and closes it when no answer comes.
+// An outage can leave a dead connection open, and every call would wait on it and time out.
+func newTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.HTTP2 = &http.HTTP2Config{SendPingTimeout: 10 * time.Second}
+	return t
 }
 
 var guid = regexp.MustCompile(`^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
